@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <cctype>
 #include <ctime>
 #include <vector>
 /*
@@ -13,8 +14,9 @@ $env:Path = "C:\msys64\ucrt64\bin;" + $env:Path
 & "C:\msys64\ucrt64\bin\g++.exe" projectCG.cpp fix.cpp -o projectCG.exe -std=c++17 -I"C:\Users\Dell\Downloads\WinBGIm-64-1.0.1\WinBGIm-64-1.0.1\WinBGIm-64-1.0.1\libbgi\include\bgi" -L"C:\Users\Dell\Downloads\WinBGIm-64-1.0.1\WinBGIm-64-1.0.1\WinBGIm-64-1.0.1\build\libbgi" -lbgi -lgdi32 -lcomdlg32 -luuid -loleaut32 -lole32 -lwinmm
 if ($LASTEXITCODE -eq 0) { .\projectCG.exe }
 
+-afrackerman heh!
 */
-
+ 
 // Window layout and world-to-screen transforms.
 int SCREEN_W = 1500, SCREEN_H = 800; // whole window (auto-sized in main)
 int VIEW_W = 912, VIEW_H = 532;      // city viewport (rest = side bar + bottom bar)
@@ -146,7 +148,6 @@ Point2 startPoint(8, 56);
 Point2 goalPoint(108, 25);
 int goalBuilding = 5;
 double goalHalf = GOAL_HALF_MAX;
-int currentLevel = 1;
 const int RESCUE_BUILDING = 4;
 const int EXTRACTION_BUILDING = 5;
 Point2 civilianPoint;
@@ -162,19 +163,13 @@ void setGoalOnBuilding(int bi, double wx)
   goalBuilding = bi;
 }
 
-void loadLevel(int n)
+void loadCity()
 {
   Building base[NUM_BUILDINGS] = {
       {0, GROUND_Y, 6, 47},
       {14, GROUND_Y, 10, 18}, {34, GROUND_Y, 8, 22}, {54, GROUND_Y, 10, 18}, {76, GROUND_Y, 9, 24}, {98, GROUND_Y, 18, 20}};
   for (int i = 0; i < NUM_BUILDINGS; i++)
     buildings[i] = base[i];
-  if (n == 2)
-  {
-    buildings[3].x = 57;
-    buildings[3].w = 6;
-    buildings[3].h = 65;
-  } // full-height wall: no safe route
   civilianPoint = Point2(buildings[RESCUE_BUILDING].x + buildings[RESCUE_BUILDING].w / 2.0,
                          buildings[RESCUE_BUILDING].y + buildings[RESCUE_BUILDING].h + 0.9);
   extractionPoint = Point2(buildings[EXTRACTION_BUILDING].x + buildings[EXTRACTION_BUILDING].w / 2.0,
@@ -605,6 +600,8 @@ bool plannedWithCivilian = false, plannedWithTakeoff = false;
 double fxT = 0.0; // web attach / release burst timer
 int fxKind = 0;   // 0 attach, 1 release
 Point2 fxPos;
+const double CRASH_BURST_SECONDS = 2.2; // length of the comic crash burst
+const double FAILURE_SCREEN_DELAY = 1.0; // the burst plays alone this long before the failure menu
 double crashT = 0.0; // comic crash burst timer
 Point2 crashPos;
 int crashPhrase = 0;
@@ -617,6 +614,27 @@ bool failureAudioPending = false, successAudioPending = false;
 bool swingAudioPlayed = false;
 int successAudioStep = 0;
 char audioStatus[64] = "Audio: ready";
+
+
+struct GameRecords
+{
+  int totalRescues; 
+  double bestTime;  
+};
+GameRecords records = {0, -1.0};
+const int MAX_RECORDED_RESCUES = 99999999;
+const char *const RECORDS_FILE_NAME = "city_rescue_records.txt";
+char recordsPath[MAX_PATH + 32] = ""; // empty = persistence off (the self-test default)
+char recordsStatus[64] = "Records: not loaded";
+bool recordsFileUnreadable = false; // an existing file failed validation; it is kept as .bad on save
+bool recordsSaveOk = true;
+double lastCompletionTime = -1.0, lastPreviousBest = -1.0; // shown on the MISSION COMPLETE screen
+bool lastCompletionNewBest = false;
+bool replayCompletionNoRecord = false;
+int missionIdentity = 1;
+int recordedMissionIdentity = 0;
+bool missionCompletionRecorded = false;
+bool currentRunIsReplay = false;
 const char *const RESCUE_AMBIENCE_PATH = "assets\\audio\\rescue_ambience.wav";
 
 struct GameWindowSearch
@@ -778,6 +796,147 @@ bool resolveProjectFile(const char *relativePath, char *resolved, size_t capacit
   return false;
 }
 
+// Counts one completed mission. A best time is replaced only by a strictly lower,
+// valid time. Returns true when the time is a new personal best (including the first).
+bool applyCompletionToRecords(GameRecords &r, double completionTime)
+{
+  if (!(completionTime > 0.0) || !std::isfinite(completionTime))
+    return false; // not a real completion time: change nothing
+  if (r.totalRescues < MAX_RECORDED_RESCUES)
+    r.totalRescues++;
+  if (r.bestTime < 0.0 || completionTime < r.bestTime)
+  {
+    r.bestTime = completionTime;
+    return true;
+  }
+  return false;
+}
+
+// A record set is consistent only if "no completions" and "no best time" go together.
+bool recordsAreValid(int total, double best)
+{
+  if (total < 0 || total > MAX_RECORDED_RESCUES)
+    return false;
+  if (total == 0)
+    return best < 0.0;
+  return best > 0.0 && best < 1e6 && std::isfinite(best);
+}
+
+// Records live beside the executable (falls back to the working directory).
+// A path that would not fit is never truncated: persistence is switched off instead.
+void initRecordsPath()
+{
+  recordsPath[0] = 0;
+  char executable[MAX_PATH];
+  DWORD length = GetModuleFileNameA(NULL, executable, MAX_PATH);
+  char *separator = length > 0 && length < MAX_PATH ? strrchr(executable, '\\') : NULL;
+  if (separator != NULL)
+    separator[1] = 0;
+  else
+  {
+    DWORD workingLength = GetCurrentDirectoryA(MAX_PATH - 1, executable);
+    if (workingLength == 0 || workingLength >= MAX_PATH - 1)
+      executable[0] = 0;
+    else
+      strcat(executable, "\\");
+  }
+  if (strlen(executable) + strlen(RECORDS_FILE_NAME) >= MAX_PATH)
+  {
+    strcpy(recordsStatus, "Records disabled: folder path too long");
+    return;
+  }
+  strcpy(recordsPath, executable);
+  strcat(recordsPath, RECORDS_FILE_NAME);
+}
+
+// Missing file = first launch (no records). A damaged file is never trusted.
+bool loadRecords()
+{
+  records.totalRescues = 0;
+  records.bestTime = -1.0;
+  recordsFileUnreadable = false;
+  if (!recordsPath[0])
+    return false;
+  FILE *file = fopen(recordsPath, "r");
+  if (file == NULL)
+  {
+    strcpy(recordsStatus, "No records yet");
+    return true;
+  }
+  char line[128];
+  bool header = false, haveTotal = false, haveBest = false, malformed = false;
+  int total = 0;
+  double best = -1.0;
+  while (fgets(line, sizeof(line), file) != NULL)
+  {
+    int version = 0;
+    if (!header)
+    {
+      if (sscanf(line, "CITY_RESCUE_RECORDS %d", &version) == 1 && version == 1)
+        header = true;
+      else
+      {
+        malformed = true;
+        break;
+      }
+    }
+    else if (sscanf(line, "total_rescues %d", &total) == 1)
+      haveTotal = true;
+    else if (sscanf(line, "best_time %lf", &best) == 1)
+      haveBest = true;
+  }
+  fclose(file);
+  if (malformed || !header || !haveTotal || !haveBest || !recordsAreValid(total, best))
+  {
+    recordsFileUnreadable = true;
+    strcpy(recordsStatus, "Records file unreadable - starting fresh");
+    return false;
+  }
+  records.totalRescues = total;
+  records.bestTime = best < 0.0 ? -1.0 : best;
+  strcpy(recordsStatus, "Records loaded");
+  return true;
+}
+
+// Writes a temporary file, then swaps it in, so an interrupted save never
+// leaves a half-written record file. An unreadable old file is kept as .bad.
+bool saveRecords()
+{
+  if (!recordsPath[0])
+  {
+    recordsSaveOk = true;
+    return true; // persistence off
+  }
+  char tempPath[sizeof(recordsPath) + 8], badPath[sizeof(recordsPath) + 8];
+  snprintf(tempPath, sizeof(tempPath), "%s.tmp", recordsPath);
+  snprintf(badPath, sizeof(badPath), "%s.bad", recordsPath);
+  if (recordsFileUnreadable)
+  {
+    MoveFileExA(recordsPath, badPath, MOVEFILE_REPLACE_EXISTING);
+    recordsFileUnreadable = false;
+  }
+  FILE *file = fopen(tempPath, "w");
+  bool ok = file != NULL;
+  if (ok)
+  {
+    ok = fprintf(file, "CITY_RESCUE_RECORDS 1\ntotal_rescues %d\nbest_time %.6f\n",
+                 records.totalRescues, records.bestTime < 0.0 ? -1.0 : records.bestTime) > 0;
+    ok = fclose(file) == 0 && ok;
+  }
+  if (ok)
+    ok = MoveFileExA(tempPath, recordsPath, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
+  if (!ok)
+  {
+    DeleteFileA(tempPath);
+    strcpy(recordsStatus, "Could not save records");
+    recordsSaveOk = false;
+    return false;
+  }
+  strcpy(recordsStatus, "Records saved");
+  recordsSaveOk = true;
+  return true;
+}
+
 void playEffect(const char *path)
 {
   if (!soundEnabled)
@@ -843,7 +1002,7 @@ void startFx(int kind, double x, double y)
 
 void startCrash(double x, double y)
 {
-  crashT = 2.2;
+  crashT = CRASH_BURST_SECONDS;
   crashPos = Point2(x, y);
   crashPhrase = rand() % NUM_PHRASES;
   failureAudioPending = true;
@@ -857,7 +1016,25 @@ void completeMission()
       landedOn != EXTRACTION_BUILDING || !atGoal(body) ||
       body.y < safeRoofY || body.y > safeRoofY + BODY_R + 1e-6)
     return;
+  if (missionStage == MISSION_COMPLETE)
+    return;
   missionStage = MISSION_COMPLETE;
+  lastCompletionTime = elapsed;
+  lastPreviousBest = records.bestTime;
+  bool missionAlreadyRecorded = missionCompletionRecorded ||
+                                recordedMissionIdentity == missionIdentity;
+  replayCompletionNoRecord = currentRunIsReplay || missionAlreadyRecorded;
+  if (!missionAlreadyRecorded && !currentRunIsReplay)
+  {
+    lastCompletionNewBest = applyCompletionToRecords(records, elapsed);
+    missionCompletionRecorded = true;
+    recordedMissionIdentity = missionIdentity;
+    saveRecords();
+  }
+  else
+  {
+    lastCompletionNewBest = false;
+  }
   mode = M_STAND;
   attachedAnchor = -1;
   celebT = 0.0;
@@ -968,6 +1145,7 @@ void resetMission()
   missionTimeRemaining = MISSION_DURATION;
   introT = 0.0;
   emergencyPlayed = false;
+  replayCompletionNoRecord = false;
   setGoalOnBuilding(RESCUE_BUILDING, civilianPoint.x);
   strcpy(status, "Emergency incoming");
 }
@@ -1005,6 +1183,7 @@ void startReplay()
   hasPred = false;
   fxT = 0.0;
   mode = M_REPLAY;
+  currentRunIsReplay = true;
   attachedAnchor = bestTrace[0].anchor;
   replayStepIndex = 0;
   replayTick = 0;
@@ -2235,7 +2414,7 @@ void drawCrashBurst()
   int size = (16 * len <= 112) ? 2 : 1;
   int tw = (size == 2 ? 16 : 8) * len, th = (size == 2 ? 32 : 16);
   int R = tw / 2 + 34;
-  double age = 2.2 - crashT;
+  double age = CRASH_BURST_SECONDS - crashT;
   double sc = age < 0.2 ? 0.4 + 3.0 * age : 1.0; // quick pop-in
   int cx = toScreenX(crashPos.x), cy = toScreenY(crashPos.y) - R - 8;
   if (cx < R + 4)
@@ -2293,30 +2472,964 @@ void drawBanner()
   }
 }
 
-void drawFailureOverlay()
+// ===== Arcade menus: START MENU, HOW TO PLAY, MISSION FAILED =====
+// These screens sit in front of the existing gameplay. They never call the
+// physics, search or replay code; they only start, restart or leave a mission
+// through resetMission() / beginMission(), exactly like the R key and intro do.
+enum AppScreen
 {
-  int cx = VIEW_W / 2, cy = VIEW_H / 2;
-  int w = VIEW_W < 620 ? VIEW_W - 24 : 596;
-  int h = 188, left = cx - w / 2, top = cy - h / 2;
-  int red = COLOR(190, 28, 40), dark = COLOR(16, 13, 23);
-  setfillstyle(SOLID_FILL, dark);
-  bar(left, top, left + w, top + h);
-  setcolor(red);
-  setlinestyle(SOLID_LINE, 0, 4);
-  rectangle(left, top, left + w, top + h);
+  APP_MAIN_MENU,
+  APP_HOW_TO_PLAY,
+  APP_GAMEPLAY
+};
+enum MenuAction
+{
+  MENU_ACTION_NONE,
+  MENU_ACTION_START,
+  MENU_ACTION_HOW_TO,
+  MENU_ACTION_BACK,
+  MENU_ACTION_RETRY,
+  MENU_ACTION_MAIN_MENU,
+  MENU_ACTION_NEXT_MISSION,
+  MENU_ACTION_REPLAY,
+  MENU_ACTION_EXIT
+};
+AppScreen appScreen = APP_MAIN_MENU; // the application launches on the start menu
+int menuSelection = 0, failSelection = 0, completeSelection = 0;
+
+const char *const GAME_TITLE = "CITY RESCUE: WEB GUARDIAN";
+const char *const TITLE_LINE_1 = "CITY RESCUE:"; // GAME_TITLE split over two lines
+const char *const TITLE_LINE_2 = "WEB GUARDIAN";
+const int MENU_ITEM_COUNT = 3;
+const char *const MAIN_MENU_LABELS[MENU_ITEM_COUNT] = {"START GAME", "HOW TO PLAY", "EXIT GAME"};
+const char *const FAILURE_MENU_LABELS[MENU_ITEM_COUNT] = {"RETRY MISSION", "MAIN MENU", "EXIT GAME"};
+const char *const MAIN_MENU_SUBTITLE = "THE CITY NEEDS YOU";
+const char *const MAIN_MENU_FOOTER = "UP/DOWN: NAVIGATE   ENTER: SELECT   ESC: EXIT";
+const char *const HOW_TO_TITLE = "HOW TO PLAY";
+const char *const HOW_TO_FOOTER = "ENTER / ESC: BACK TO MENU";
+const char *const FAILURE_TITLE = "MISSION FAILED!";
+const char *const FAILURE_FOOTER = "UP/DOWN: NAVIGATE   ENTER: SELECT   ESC: MAIN MENU";
+const char *const FAILURE_CARRIED_TEXT = "THE CIVILIAN WAS ABOARD - TRY AGAIN!";
+const char *const FAILURE_WAITING_TEXT = "THE CIVILIAN IS STILL WAITING!";
+const int COMPLETE_ITEM_COUNT = 4;
+const char *const COMPLETE_MENU_LABELS[COMPLETE_ITEM_COUNT] = {"NEXT MISSION", "REPLAY", "MAIN MENU", "EXIT GAME"};
+const char *const COMPLETE_TITLE = "MISSION COMPLETE!";
+const char *const COMPLETE_FOOTER = "UP/DOWN: NAVIGATE   ENTER: SELECT   ESC: MAIN MENU";
+const char *const NEW_RECORD_TEXT = "NEW PERSONAL BEST!";
+const char *const RECORD_SAVE_FAILED_TEXT = "RECORDS COULD NOT BE SAVED";
+const double COMPLETE_SCREEN_DELAY = 1.5; // celebration + success audio play first
+
+// The controls below are the gameplay keys handled in main(); keep them in sync.
+struct HowToControl
+{
+  const char *key, *action;
+};
+const int HOW_TO_CONTROL_COUNT = 17;
+const HowToControl HOW_TO_CONTROLS[HOW_TO_CONTROL_COUNT] = {
+    {"SPACE", "ATTACH / RELEASE WEB"}, {"LEFT/RIGHT", "SELECT ANCHOR"},
+    {"UP/DOWN", "CHANGE RELEASE ANGLE"}, {"E", "RESCUE CIVILIAN"},
+    {"ENTER", "PLAN ROUTE TO OBJECTIVE"}, {"X", "REPLAY / STOP ROUTE"},
+    {"V", "SHOW / HIDE ROUTE"}, {"Q", "AUTO-RELEASE ASSIST"},
+    {"P", "PAUSE / RESUME"}, {"N", "STEP 0.05 S (PAUSED)"},
+    {"M", "SLOW MOTION"}, {"R", "RESTART MISSION"},
+    {"Y", "DAY / NIGHT"},
+    {"F", "MAXIMIZE / RESTORE"}, {"S", "SOUND EFFECTS ON/OFF"},
+    {"B", "CITY AMBIENCE ON/OFF"}, {"ESC", "EXIT GAME"}};
+const int HOW_TO_KEY_CHARS = 10, HOW_TO_ACTION_CHARS = 23, HOW_TO_COLUMN_GAP = 3;
+const int HOW_TO_LINE_CHARS = 2 * (HOW_TO_KEY_CHARS + 1 + HOW_TO_ACTION_CHARS) + HOW_TO_COLUMN_GAP;
+const int HOW_TO_GOAL_COUNT = 3;
+const char *const HOW_TO_GOAL[HOW_TO_GOAL_COUNT] = {
+    "SWING FROM THE TOWER AND LAND ON THE RESCUE ROOF.",
+    "STAND BY THE CIVILIAN, PRESS E, THEN CARRY THEM",
+    "TO THE GREEN SAFE ZONE BEFORE THE 60 S TIMER ENDS."};
+const int HOW_TO_TIP_COUNT = 3;
+const char *const HOW_TO_TIPS[HOW_TO_TIP_COUNT] = {
+    "AVOID WALLS, THE STREET AND OTHER ROOFTOPS.",
+    "ON THE RESCUE ROOF, PICKING A5 SWINGS ON A4 FIRST.",
+    "SPACE OR ENTER SKIPS THE MISSION INTRO."};
+
+// ---------- 5x7 pixel font (arcade typography, drawn with filled blocks) ----------
+struct PixelGlyph
+{
+  char c;
+  const char *rows; // 7 rows x 5 columns, '#' = lit pixel
+};
+const PixelGlyph PIXEL_FONT[] = {
+    {'A', ".###." "#...#" "#...#" "#####" "#...#" "#...#" "#...#"},
+    {'B', "####." "#...#" "#...#" "####." "#...#" "#...#" "####."},
+    {'C', ".###." "#...#" "#...." "#...." "#...." "#...#" ".###."},
+    {'D', "####." "#...#" "#...#" "#...#" "#...#" "#...#" "####."},
+    {'E', "#####" "#...." "#...." "####." "#...." "#...." "#####"},
+    {'F', "#####" "#...." "#...." "####." "#...." "#...." "#...."},
+    {'G', ".###." "#...#" "#...." "#.###" "#...#" "#...#" ".####"},
+    {'H', "#...#" "#...#" "#...#" "#####" "#...#" "#...#" "#...#"},
+    {'I', ".###." "..#.." "..#.." "..#.." "..#.." "..#.." ".###."},
+    {'J', "..###" "...#." "...#." "...#." "#..#." "#..#." ".##.."},
+    {'K', "#...#" "#..#." "#.#.." "##..." "#.#.." "#..#." "#...#"},
+    {'L', "#...." "#...." "#...." "#...." "#...." "#...." "#####"},
+    {'M', "#...#" "##.##" "#.#.#" "#.#.#" "#...#" "#...#" "#...#"},
+    {'N', "#...#" "#...#" "##..#" "#.#.#" "#..##" "#...#" "#...#"},
+    {'O', ".###." "#...#" "#...#" "#...#" "#...#" "#...#" ".###."},
+    {'P', "####." "#...#" "#...#" "####." "#...." "#...." "#...."},
+    {'Q', ".###." "#...#" "#...#" "#...#" "#.#.#" "#..#." ".##.#"},
+    {'R', "####." "#...#" "#...#" "####." "#.#.." "#..#." "#...#"},
+    {'S', ".####" "#...." "#...." ".###." "....#" "....#" "####."},
+    {'T', "#####" "..#.." "..#.." "..#.." "..#.." "..#.." "..#.."},
+    {'U', "#...#" "#...#" "#...#" "#...#" "#...#" "#...#" ".###."},
+    {'V', "#...#" "#...#" "#...#" "#...#" "#...#" ".#.#." "..#.."},
+    {'W', "#...#" "#...#" "#...#" "#.#.#" "#.#.#" "#.#.#" ".#.#."},
+    {'X', "#...#" "#...#" ".#.#." "..#.." ".#.#." "#...#" "#...#"},
+    {'Y', "#...#" "#...#" ".#.#." "..#.." "..#.." "..#.." "..#.."},
+    {'Z', "#####" "....#" "...#." "..#.." ".#..." "#...." "#####"},
+    {'0', ".###." "#...#" "#..##" "#.#.#" "##..#" "#...#" ".###."},
+    {'1', "..#.." ".##.." "..#.." "..#.." "..#.." "..#.." ".###."},
+    {'2', ".###." "#...#" "....#" "...#." "..#.." ".#..." "#####"},
+    {'3', "####." "....#" "....#" ".###." "....#" "....#" "####."},
+    {'4', "...#." "..##." ".#.#." "#..#." "#####" "...#." "...#."},
+    {'5', "#####" "#...." "####." "....#" "....#" "#...#" ".###."},
+    {'6', ".###." "#...." "#...." "####." "#...#" "#...#" ".###."},
+    {'7', "#####" "....#" "...#." "..#.." ".#..." ".#..." ".#..."},
+    {'8', ".###." "#...#" "#...#" ".###." "#...#" "#...#" ".###."},
+    {'9', ".###." "#...#" "#...#" ".####" "....#" "....#" ".###."},
+    {'.', "....." "....." "....." "....." "....." ".##.." ".##.."},
+    {',', "....." "....." "....." "....." ".##.." "..#.." ".#..."},
+    {':', "....." ".##.." ".##.." "....." ".##.." ".##.." "....."},
+    {'!', "..#.." "..#.." "..#.." "..#.." "..#.." "....." "..#.."},
+    {'?', ".###." "#...#" "....#" "...#." "..#.." "....." "..#.."},
+    {'-', "....." "....." "....." "#####" "....." "....." "....."},
+    {'/', "....#" "....#" "...#." "..#.." ".#..." "#...." "#...."},
+    {'\'', "..#.." "..#.." ".#..." "....." "....." "....." "....."},
+    {'(', "...#." "..#.." ".#..." ".#..." ".#..." "..#.." "...#."},
+    {')', ".#..." "..#.." "...#." "...#." "...#." "..#.." ".#..."},
+    {'+', "....." "..#.." "..#.." "#####" "..#.." "..#.." "....."},
+    {'<', "...#." "..#.." ".#..." "#...." ".#..." "..#.." "...#."},
+    {'>', ".#..." "..#.." "...#." "....#" "...#." "..#.." ".#..."},
+    {'=', "....." "....." "#####" "....." "#####" "....." "....."}};
+const int PIXEL_FONT_COUNT = (int)(sizeof(PIXEL_FONT) / sizeof(PIXEL_FONT[0]));
+
+const char *const SPIDER_SPRITE = // 11 x 9 spider emblem
+    "#.........#" ".#..###..#." "..#.###.#.." "#..#####..#" ".#########."
+    "#..#####..#" "..#.###.#.." ".#...#...#." "#.........#";
+const char *const HEART_SPRITE = // 7 x 6 mission-status heart
+    ".##.##." "#######" "#######" ".#####." "..###.." "...#...";
+const char *const POINTER_RIGHT_SPRITE = // 4 x 7 selection pointer
+    "#..." "##.." "###." "####" "###." "##.." "#...";
+const char *const POINTER_LEFT_SPRITE =
+    "...#" "..##" ".###" "####" ".###" "..##" "...#";
+
+const char *findPixelGlyph(char c)
+{
+  if (c >= 'a' && c <= 'z')
+    c = (char)(c - 'a' + 'A');
+  for (int i = 0; i < PIXEL_FONT_COUNT; i++)
+    if (PIXEL_FONT[i].c == c)
+      return PIXEL_FONT[i].rows;
+  return NULL;
+}
+
+bool pixelTextSupported(const char *s)
+{
+  for (; *s; s++)
+    if (*s != ' ' && findPixelGlyph(*s) == NULL)
+      return false;
+  return true;
+}
+
+int pixelTextWidth(const char *s, int scale)
+{
+  int n = (int)strlen(s);
+  return n > 0 ? (n * 6 - 1) * scale : 0;
+}
+
+// Largest scale <= wanted that keeps the text within maxWidth (never below 1).
+int fitPixelScale(const char *s, int maxWidth, int wanted)
+{
+  int n = (int)strlen(s);
+  int fit = n > 0 ? maxWidth / (n * 6) : wanted;
+  int scale = wanted < fit ? wanted : fit;
+  return scale < 1 ? 1 : scale;
+}
+
+int clampInt(int v, int lo, int hi) { return v < lo ? lo : (v > hi ? hi : v); }
+
+// Draws a block bitmap: optional drop shadow, optional dark outline, then the
+// main colour with a lighter top band (the two-tone arcade highlight).
+void drawPixelBits(int x, int y, const char *bits, int w, int h, int scale,
+                   int mainCol, int lightCol, int outlineCol, int shadowCol)
+{
+  int o = scale / 3;
+  int sh = scale / 2 > 0 ? scale / 2 : 1;
+  for (int pass = 0; pass < 3; pass++)
+  {
+    if (pass == 0 && shadowCol < 0)
+      continue;
+    if (pass == 1 && (outlineCol < 0 || o == 0))
+      continue;
+    int grow = pass == 2 ? 0 : o;
+    int off = pass == 0 ? sh : 0;
+    if (pass == 0)
+      setfillstyle(SOLID_FILL, shadowCol);
+    else if (pass == 1)
+      setfillstyle(SOLID_FILL, outlineCol);
+    for (int r = 0; r < h; r++)
+    {
+      if (pass == 2)
+        setfillstyle(SOLID_FILL, r < 2 && lightCol >= 0 ? lightCol : mainCol);
+      for (int c = 0; c < w; c++)
+        if (bits[r * w + c] == '#')
+          bar(x + c * scale - grow + off, y + r * scale - grow + off,
+              x + (c + 1) * scale - 1 + grow + off, y + (r + 1) * scale - 1 + grow + off);
+    }
+  }
+}
+
+void drawPixelText(int x, int y, const char *s, int scale, int mainCol,
+                   int lightCol = -1, int outlineCol = -1, int shadowCol = -1)
+{
+  for (; *s; s++, x += 6 * scale)
+  {
+    const char *g = findPixelGlyph(*s);
+    if (g != NULL)
+      drawPixelBits(x, y, g, 5, 7, scale, mainCol, lightCol, outlineCol, shadowCol);
+  }
+}
+
+void drawPixelTextCentered(int cx, int y, const char *s, int scale, int mainCol,
+                           int lightCol = -1, int outlineCol = -1, int shadowCol = -1)
+{
+  drawPixelText(cx - pixelTextWidth(s, scale) / 2, y, s, scale, mainCol, lightCol, outlineCol, shadowCol);
+}
+
+struct PanelRect
+{
+  int l, t, r, b;
+  int w() const { return r - l; }
+  int h() const { return b - t; }
+  int cx() const { return (l + r) / 2; }
+};
+
+PanelRect panelFromMargins(int W, int H, double fx, double fy)
+{
+  PanelRect p;
+  p.l = (int)(W * fx);
+  p.r = W - 1 - (int)(W * fx);
+  p.t = (int)(H * fy);
+  p.b = H - 1 - (int)(H * fy);
+  return p;
+}
+
+struct MainMenuLayout
+{
+  PanelRect p;
+  int small, footer, title, option, margin;
+  int hudY, spiderY, title1Y, title2Y, subtitleY, strandY, optionY, optionStep, footerY;
+};
+
+MainMenuLayout computeMainMenuLayout(int W, int H)
+{
+  MainMenuLayout L;
+  L.p = panelFromMargins(W, H, 0.07, 0.07);
+  int pw = L.p.w(), ph = L.p.h();
+  L.margin = pw / 25;
+  L.small = fitPixelScale(MAIN_MENU_SUBTITLE, pw * 6 / 10, clampInt(ph / 170, 1, 3));
+  L.footer = fitPixelScale(MAIN_MENU_FOOTER, pw * 9 / 10, L.small);
+  L.title = fitPixelScale(TITLE_LINE_2, pw * 84 / 100, clampInt(ph * 26 / 100 / 16, 2, 14));
+  L.title = fitPixelScale(TITLE_LINE_1, pw * 84 / 100, L.title);
+  L.option = fitPixelScale(MAIN_MENU_LABELS[1], pw / 2, clampInt(ph / 112, 2, 6));
+  L.hudY = L.p.t + ph * 6 / 100;
+  L.spiderY = L.p.t + ph * 8 / 100;
+  L.title1Y = L.p.t + ph * 17 / 100;
+  L.title2Y = L.title1Y + 9 * L.title;
+  L.subtitleY = L.title2Y + 7 * L.title + ph * 4 / 100;
+  L.strandY = L.subtitleY + 7 * L.small + ph * 3 / 100;
+  L.optionY = L.p.t + ph * 58 / 100;
+  L.optionStep = ph * 95 / 1000 > 12 * L.option ? ph * 95 / 1000 : 12 * L.option;
+  L.footerY = L.p.b - ph * 5 / 100 - 7 * L.footer;
+  return L;
+}
+
+struct HowToLayout
+{
+  PanelRect p;
+  int header, body, footer, headerY, bodyY, lineStep, footerY, x0, column2X;
+};
+
+HowToLayout computeHowToLayout(int W, int H)
+{
+  HowToLayout L;
+  L.p = panelFromMargins(W, H, 0.06, 0.05);
+  int pw = L.p.w(), ph = L.p.h();
+  L.header = fitPixelScale(HOW_TO_TITLE, pw * 6 / 10, clampInt(ph / 95, 2, 8));
+  L.footer = fitPixelScale(HOW_TO_FOOTER, pw * 9 / 10, clampInt(ph / 190, 1, 3));
+  L.headerY = L.p.t + ph * 5 / 100;
+  L.footerY = L.p.b - ph * 5 / 100 - 7 * L.footer;
+  L.bodyY = L.headerY + 7 * L.header + ph * 5 / 100;
+  const int lines = HOW_TO_GOAL_COUNT + 2 + (HOW_TO_CONTROL_COUNT + 1) / 2 + 1 + HOW_TO_TIP_COUNT;
+  int byHeight = (L.footerY - ph * 3 / 100 - L.bodyY) / (lines * 10);
+  int byWidth = (pw * 92 / 100) / (HOW_TO_LINE_CHARS * 6);
+  L.body = clampInt(byHeight < byWidth ? byHeight : byWidth, 1, 4);
+  L.lineStep = 10 * L.body;
+  int freeSpace = (L.footerY - ph * 3 / 100 - L.bodyY) - lines * L.lineStep;
+  if (freeSpace > 0)
+    L.bodyY += freeSpace / 2; // centre the text block between title and footer
+  L.x0 = L.p.cx() - HOW_TO_LINE_CHARS * 6 * L.body / 2;
+  L.column2X = L.x0 + (HOW_TO_KEY_CHARS + 1 + HOW_TO_ACTION_CHARS + HOW_TO_COLUMN_GAP) * 6 * L.body;
+  return L;
+}
+
+struct FailureLayout
+{
+  PanelRect p;
+  int small, footer, title, option, margin;
+  int hudY, titleY, reasonY, detailY, optionY, optionStep, footerY;
+};
+
+FailureLayout computeFailureLayout(int W, int H)
+{
+  FailureLayout L;
+  L.p = panelFromMargins(W, H, 0.12, 0.09);
+  int pw = L.p.w(), ph = L.p.h();
+  L.margin = pw / 25;
+  L.small = fitPixelScale("REASON: BUILDING COLLISION", pw * 88 / 100, clampInt(ph / 150, 1, 3));
+  L.small = fitPixelScale(FAILURE_CARRIED_TEXT, pw * 88 / 100, L.small);
+  L.footer = fitPixelScale(FAILURE_FOOTER, pw * 9 / 10, L.small);
+  L.title = fitPixelScale(FAILURE_TITLE, pw * 84 / 100, clampInt(ph * 16 / 100 / 7, 2, 12));
+  L.option = fitPixelScale(FAILURE_MENU_LABELS[0], pw / 2, clampInt(ph / 95, 2, 6));
+  L.hudY = L.p.t + ph * 6 / 100;
+  L.titleY = L.p.t + ph * 19 / 100;
+  L.reasonY = L.titleY + 7 * L.title + ph * 6 / 100;
+  L.detailY = L.reasonY + 11 * L.small;
+  L.optionY = L.p.t + ph * 57 / 100;
+  L.optionStep = ph * 105 / 1000;
+  L.footerY = L.p.b - ph * 7 / 100 - 7 * L.footer;
+  return L;
+}
+
+struct CompleteLayout
+{
+  PanelRect p;
+  int small, footer, title, option, margin;
+  int hudY, titleY, infoY, infoStep, optionY, optionStep, footerY;
+};
+
+CompleteLayout computeCompleteLayout(int W, int H)
+{
+  CompleteLayout L;
+  L.p = panelFromMargins(W, H, 0.12, 0.04);
+  int pw = L.p.w(), ph = L.p.h();
+  L.margin = pw / 25;
+  L.small = fitPixelScale("NEW PERSONAL BEST!  WAS 999.99 S", pw * 88 / 100, clampInt(ph / 150, 1, 3));
+  L.footer = fitPixelScale(COMPLETE_FOOTER, pw * 9 / 10, L.small);
+  L.title = fitPixelScale(COMPLETE_TITLE, pw * 84 / 100, clampInt(ph * 85 / 1000 / 7, 2, 12));
+  L.option = fitPixelScale(COMPLETE_MENU_LABELS[0], pw / 2, clampInt(ph / 135, 2, 5));
+  L.hudY = L.p.t + ph * 5 / 100;
+  L.titleY = L.p.t + ph * 16 / 100;
+  L.infoY = L.titleY + 7 * L.title + ph * 4 / 100;
+  L.infoStep = 11 * L.small;
+  L.optionY = L.p.t + ph * 58 / 100;
+  L.optionStep = ph * 8 / 100 > 12 * L.option ? ph * 8 / 100 : 12 * L.option;
+  L.footerY = L.p.b - ph * 5 / 100 - 7 * L.footer;
+  return L;
+}
+
+// ---------- shared decorations ----------
+const int MENU_NAVY = COLOR(9, 13, 38);
+const int MENU_RED = COLOR(214, 32, 44);
+const int MENU_RED_LIGHT = COLOR(255, 118, 112);
+const int MENU_RED_DARK = COLOR(78, 6, 16);
+const int MENU_BLUE = COLOR(38, 92, 228);
+const int MENU_BLUE_LIGHT = COLOR(126, 172, 255);
+const int MENU_BLUE_DARK = COLOR(4, 10, 46);
+const int MENU_WEB = COLOR(68, 90, 158);
+const int MENU_WEB_BRIGHT = COLOR(205, 220, 255);
+const int MENU_TEXT = COLOR(222, 228, 244);
+const int MENU_MUTED = COLOR(140, 156, 198);
+const int MENU_GOLD = COLOR(255, 208, 72);
+
+void fillRoundRect(int l, int t, int r, int b, int rad, int col)
+{
+  if (rad * 2 > r - l)
+    rad = (r - l) / 2;
+  if (rad * 2 > b - t)
+    rad = (b - t) / 2;
+  setfillstyle(SOLID_FILL, col);
+  setcolor(col);
+  bar(l + rad, t, r - rad, b);
+  bar(l, t + rad, r, b - rad);
+  fillellipse(l + rad, t + rad, rad, rad);
+  fillellipse(r - rad, t + rad, rad, rad);
+  fillellipse(l + rad, b - rad, rad, rad);
+  fillellipse(r - rad, b - rad, rad, rad);
+}
+
+// Horizontal inset of a rounded rectangle's edge at coordinate v (exact circle corners).
+int roundedInset(int v, int lo, int hi, int rad)
+{
+  int d = 0;
+  if (v < lo + rad)
+    d = lo + rad - v;
+  else if (v > hi - rad)
+    d = v - (hi - rad);
+  else
+    return 0;
+  if (d >= rad)
+    return rad;
+  return (int)(rad - sqrt((double)rad * rad - (double)d * d) + 0.5);
+}
+
+// Quarter spider web anchored in a window corner; one ring shimmers over time.
+void drawCornerWeb(int ox, int oy, int dx, int dy, int R, int phase)
+{
+  const int SPOKES = 6, RINGS = 5;
+  int shimmer = 1 + (int)(animT * 1.6 + phase) % RINGS;
   setlinestyle(SOLID_LINE, 0, 1);
-  setcolor(COLOR(255, 210, 55));
-  settextstyle(DEFAULT_FONT, HORIZ_DIR, 3);
-  outtextxy(cx - 180, top + 22, (char *)"MISSION FAILED!");
+  setcolor(MENU_WEB);
+  for (int i = 0; i <= SPOKES; i++)
+  {
+    double a = (PI / 2.0) * i / SPOKES;
+    line(ox, oy, ox + dx * (int)(R * cos(a)), oy + dy * (int)(R * sin(a)));
+  }
+  for (int k = 1; k <= RINGS; k++)
+  {
+    double rr = R * k / (RINGS + 0.4);
+    setcolor(k == shimmer ? MENU_WEB_BRIGHT : MENU_WEB);
+    for (int i = 0; i < SPOKES; i++)
+    {
+      double a1 = (PI / 2.0) * i / SPOKES, a2 = (PI / 2.0) * (i + 1) / SPOKES, am = (a1 + a2) / 2.0;
+      int x1 = ox + dx * (int)(rr * cos(a1)), y1 = oy + dy * (int)(rr * sin(a1));
+      int x2 = ox + dx * (int)(rr * cos(a2)), y2 = oy + dy * (int)(rr * sin(a2));
+      int xm = ox + dx * (int)(rr * 0.9 * cos(am)), ym = oy + dy * (int)(rr * 0.9 * sin(am)); // sag
+      line(x1, y1, xm, ym);
+      line(xm, ym, x2, y2);
+    }
+  }
+}
+
+void drawScreenCornerWebs()
+{
+  int R = (SCREEN_W < SCREEN_H ? SCREEN_W : SCREEN_H) * 17 / 100;
+  drawCornerWeb(0, 0, 1, 1, R, 0);
+  drawCornerWeb(SCREEN_W - 1, 0, -1, 1, R, 2);
+  drawCornerWeb(0, SCREEN_H - 1, 1, -1, R, 3);
+  drawCornerWeb(SCREEN_W - 1, SCREEN_H - 1, -1, -1, R, 1);
+}
+
+int panelRadius(const PanelRect &p) { return (p.w() < p.h() ? p.w() : p.h()) / 14; }
+int panelBezel(const PanelRect &p) { int pad = panelRadius(p) / 2; return pad < 6 ? 6 : pad; }
+
+// Arcade cabinet: perspective bezel around the CRT panel (start menu and how-to).
+void drawCabinet(const PanelRect &p)
+{
+  int pad = panelBezel(p) + 4;
+  int ol = p.l - pad, ot = p.t - pad, orr = p.r + pad, ob = p.b + pad;
+  int W = SCREEN_W - 1, H = SCREEN_H - 1;
+  int top[8] = {0, 0, W, 0, orr, ot, ol, ot};
+  int bottom[8] = {0, H, W, H, orr, ob, ol, ob};
+  int left[8] = {0, 0, ol, ot, ol, ob, 0, H};
+  int right[8] = {W, 0, orr, ot, orr, ob, W, H};
+  int cols[4] = {COLOR(20, 32, 86), COLOR(7, 12, 38), COLOR(13, 21, 60), COLOR(13, 21, 60)};
+  int *polys[4] = {top, bottom, left, right};
+  for (int i = 0; i < 4; i++)
+  {
+    setcolor(cols[i]);
+    setfillstyle(SOLID_FILL, cols[i]);
+    fillpoly(4, polys[i]);
+  }
+  setcolor(COLOR(38, 56, 118));
+  setlinestyle(SOLID_LINE, 0, 2);
+  line(0, 0, ol, ot);
+  line(W, 0, orr, ot);
+  line(0, H, ol, ob);
+  line(W, H, orr, ob);
+  setlinestyle(SOLID_LINE, 0, 1);
+}
+
+// CRT screen: bezel, red ring, navy glass, web watermark, grid, scanlines, glare.
+void drawArcadePanel(const PanelRect &p, int bezelCol, int ringCol, int glareCol)
+{
+  int rad = panelRadius(p), pad = panelBezel(p);
+  fillRoundRect(p.l - pad - 4, p.t - pad - 4, p.r + pad + 4, p.b + pad + 4, rad + pad + 4, BLACK);
+  fillRoundRect(p.l - pad, p.t - pad, p.r + pad, p.b + pad, rad + pad, bezelCol);
+  fillRoundRect(p.l - 4, p.t - 4, p.r + 4, p.b + 4, rad + 4, ringCol);
+  fillRoundRect(p.l - 1, p.t - 1, p.r + 1, p.b + 1, rad + 1, BLACK);
+  fillRoundRect(p.l, p.t, p.r, p.b, rad, MENU_NAVY);
+
+  int cx = p.cx(), cy = (p.t + p.b) / 2;
+  drawWebNet(cx, cy, p.h() * 42 / 100, 12, 4, COLOR(16, 25, 62)); // faint web watermark
+
+  int cell = p.h() / 9 > 12 ? p.h() / 9 : 12;
+  setcolor(COLOR(19, 29, 72));
+  for (int x = p.l + cell; x < p.r - 2; x += cell)
+  {
+    int in = roundedInset(x, p.l, p.r, rad);
+    line(x, p.t + in + 1, x, p.b - in - 1);
+  }
+  for (int y = p.t + cell; y < p.b - 2; y += cell)
+  {
+    int in = roundedInset(y, p.t, p.b, rad);
+    line(p.l + in + 1, y, p.r - in - 1, y);
+  }
+  setcolor(COLOR(6, 9, 28));
+  for (int y = p.t + 2; y < p.b - 1; y += 3)
+  {
+    int in = roundedInset(y, p.t, p.b, rad);
+    line(p.l + in + 1, y, p.r - in - 1, y);
+  }
+
+  // glass reflections, top-left and bottom-right (as on the reference CRT)
+  double rx = p.w() * 0.47, ry = p.h() * 0.45;
+  setcolor(glareCol);
+  for (int arcIndex = 0; arcIndex < 2; arcIndex++)
+  {
+    double a0 = arcIndex == 0 ? 1.12 * PI : 0.12 * PI, a1 = a0 + 0.26 * PI;
+    for (int band = 0; band < 2; band++)
+    {
+      setlinestyle(SOLID_LINE, 0, band == 0 ? 3 : 1);
+      double k = band == 0 ? 1.0 : 0.93;
+      for (int s = 0; s < 12; s++)
+      {
+        double t0 = a0 + (a1 - a0) * s / 12.0, t1 = a0 + (a1 - a0) * (s + 1) / 12.0;
+        line(cx + (int)(rx * k * cos(t0)), cy + (int)(ry * k * sin(t0)),
+             cx + (int)(rx * k * cos(t1)), cy + (int)(ry * k * sin(t1)));
+      }
+    }
+  }
+  setlinestyle(SOLID_LINE, 0, 1);
+}
+
+// A single web strand that sags between two points, with knot dots.
+void drawWebStrand(int x0, int x1, int y, int sag)
+{
+  setcolor(MENU_WEB);
+  int segs = 16, px = x0, py = y;
+  for (int i = 1; i <= segs; i++)
+  {
+    double t = (double)i / segs;
+    int x = x0 + (int)((x1 - x0) * t), yy = y + (int)(sag * sin(PI * t));
+    line(px, py, x, yy);
+    px = x;
+    py = yy;
+  }
+  setfillstyle(SOLID_FILL, MENU_WEB_BRIGHT);
+  for (int i = 1; i < 4; i++)
+  {
+    double t = i / 4.0 + 0.04 * sin(animT * 1.3 + i);
+    fillellipse(x0 + (int)((x1 - x0) * t), y + (int)(sag * sin(PI * t)), 1, 1);
+  }
+}
+
+// Spider hanging on a thread from (cx, threadTop); bobs gently.
+void drawHangingSpider(int cx, int threadTop, int y, int scale)
+{
+  int bob = (int)(sin(animT * 1.6) * 3.0 * scale);
+  int top = y + bob;
+  setcolor(MENU_TEXT);
+  line(cx, threadTop, cx, top + scale);
+  drawPixelBits(cx - 11 * scale / 2, top, SPIDER_SPRITE, 11, 9, scale,
+                MENU_RED, MENU_RED_LIGHT, BLACK, -1);
+}
+
+// "RESCUES" label with a pixel heart and the saved total, right-aligned at `right`.
+void drawRescueBadge(int right, int y, int scale)
+{
+  char count[16];
+  snprintf(count, sizeof(count), "%d", records.totalRescues);
+  drawPixelText(right - pixelTextWidth("RESCUES", scale), y, "RESCUES", scale, MENU_GOLD, -1, -1, BLACK);
+  int heartScale = scale + 1, countWidth = pixelTextWidth(count, scale + 1);
+  int rowY = y + 10 * scale;
+  bool any = records.totalRescues > 0;
+  drawPixelBits(right - countWidth - 3 * scale - 7 * heartScale, rowY, HEART_SPRITE, 7, 6, heartScale,
+                any ? MENU_RED : COLOR(38, 48, 96), any ? MENU_RED_LIGHT : -1, -1, any ? BLACK : -1);
+  drawPixelText(right - countWidth, rowY, count, scale + 1, WHITE, -1, -1, BLACK);
+}
+
+// Menu options with a highlighted bar and animated pixel pointers around the selection.
+void drawOptionList(int cx, int y0, int step, const char *const *labels, int count,
+                    int selected, int scale)
+{
+  int bob = (int)(fabs(sin(animT * 6.0)) * 2.0 * scale);
+  for (int i = 0; i < count; i++)
+  {
+    int y = y0 + i * step;
+    int w = pixelTextWidth(labels[i], scale);
+    if (i == selected)
+    {
+      int padX = 4 * scale, padY = 2 * scale;
+      setfillstyle(SOLID_FILL, MENU_RED_DARK);
+      bar(cx - w / 2 - padX, y - padY, cx + w / 2 + padX, y + 7 * scale + padY);
+      setcolor(MENU_RED);
+      rectangle(cx - w / 2 - padX, y - padY, cx + w / 2 + padX, y + 7 * scale + padY);
+      int gap = 3 * scale + bob;
+      drawPixelBits(cx - w / 2 - padX - gap - 4 * scale, y, POINTER_RIGHT_SPRITE, 4, 7, scale,
+                    MENU_RED, MENU_GOLD, -1, BLACK);
+      drawPixelBits(cx + w / 2 + padX + gap, y, POINTER_LEFT_SPRITE, 4, 7, scale,
+                    MENU_RED, MENU_GOLD, -1, BLACK);
+      drawPixelTextCentered(cx, y, labels[i], scale, WHITE, COLOR(255, 214, 210), COLOR(120, 10, 22), BLACK);
+    }
+    else
+      drawPixelTextCentered(cx, y, labels[i], scale, COLOR(105, 135, 205), MENU_BLUE_LIGHT, -1, BLACK);
+  }
+}
+
+// Consistent creator watermark for every application screen.
+void drawCreatorSignature()
+{
+  setviewport(0, 0, SCREEN_W - 1, SCREEN_H - 1, 1);
   settextstyle(SANS_SERIF_FONT, HORIZ_DIR, 1);
-  setcolor(WHITE);
-  char reason[96];
-  sprintf(reason, "Reason: %.60s", failureReason[0] ? failureReason : "Mission failed");
-  outtextxy(cx - 168, top + 76, reason);
-  outtextxy(cx - 168, top + 99, (char *)"Spider-Man did not reach the rescue point.");
-  setcolor(COLOR(255, 215, 65));
-  outtextxy(cx - 72, top + 128, (char *)"Press R to restart");
   setbkcolor(BLACK);
+  setcolor(COLOR(125, 145, 185));
+  outtextxy(SCREEN_W - 92, SCREEN_H - 17, (char *)"ACKERMAN");
+  setcolor(COLOR(205, 35, 45));
+  circle(SCREEN_W - 103, SCREEN_H - 12, 4);
+  line(SCREEN_W - 107, SCREEN_H - 12, SCREEN_W - 99, SCREEN_H - 12);
+  line(SCREEN_W - 103, SCREEN_H - 16, SCREEN_W - 103, SCREEN_H - 8);
+  settextstyle(DEFAULT_FONT, HORIZ_DIR, 1);
+  setbkcolor(BLACK);
+}
+
+// ---------- screens ----------
+void drawMainMenuScreen()
+{
+  MainMenuLayout L = computeMainMenuLayout(SCREEN_W, SCREEN_H);
+  const PanelRect &p = L.p;
+  drawCabinet(p);
+  drawScreenCornerWebs();
+  drawArcadePanel(p, COLOR(20, 34, 98), MENU_RED, COLOR(40, 54, 112));
+
+  char value[32];
+  drawPixelText(p.l + L.margin, L.hudY, "BEST TIME", L.small, MENU_GOLD, -1, -1, BLACK);
+  if (records.bestTime >= 0.0)
+    snprintf(value, sizeof(value), "%.2f S", records.bestTime);
+  else
+    strcpy(value, "--.-- S");
+  drawPixelText(p.l + L.margin, L.hudY + 10 * L.small, value, L.small + 1, MENU_RED_LIGHT, -1, -1, BLACK);
+  drawRescueBadge(p.r - L.margin, L.hudY, L.small);
+
+  drawHangingSpider(p.cx(), p.t + 2, L.spiderY, L.small > 1 ? L.small : 2);
+  drawPixelTextCentered(p.cx(), L.title1Y, TITLE_LINE_1, L.title, MENU_RED, MENU_RED_LIGHT,
+                        COLOR(60, 0, 10), BLACK);
+  drawPixelTextCentered(p.cx(), L.title2Y, TITLE_LINE_2, L.title, MENU_BLUE, MENU_BLUE_LIGHT,
+                        MENU_BLUE_DARK, BLACK);
+  drawPixelTextCentered(p.cx(), L.subtitleY, MAIN_MENU_SUBTITLE, L.small, MENU_TEXT, -1, -1, BLACK);
+  drawWebStrand(p.cx() - p.w() * 28 / 100, p.cx() + p.w() * 28 / 100, L.strandY, L.small * 3);
+
+  drawOptionList(p.cx(), L.optionY, L.optionStep, MAIN_MENU_LABELS, MENU_ITEM_COUNT,
+                 menuSelection, L.option);
+  drawPixelTextCentered(p.cx(), L.footerY, MAIN_MENU_FOOTER, L.footer, MENU_MUTED);
+}
+
+void drawHowToPlayScreen()
+{
+  HowToLayout L = computeHowToLayout(SCREEN_W, SCREEN_H);
+  const PanelRect &p = L.p;
+  drawCabinet(p);
+  drawScreenCornerWebs();
+  drawArcadePanel(p, COLOR(20, 34, 98), MENU_RED, COLOR(40, 54, 112));
+
+  drawPixelTextCentered(p.cx(), L.headerY, HOW_TO_TITLE, L.header, MENU_RED, MENU_RED_LIGHT,
+                        COLOR(60, 0, 10), BLACK);
+  int y = L.bodyY, s = L.body;
+  for (int i = 0; i < HOW_TO_GOAL_COUNT; i++, y += L.lineStep)
+    drawPixelText(L.x0, y, HOW_TO_GOAL[i], s, MENU_TEXT, -1, -1, BLACK);
+  y += L.lineStep;
+  drawPixelText(L.x0, y, "CONTROLS", s, MENU_BLUE_LIGHT, -1, -1, BLACK);
+  y += L.lineStep;
+  int half = (HOW_TO_CONTROL_COUNT + 1) / 2;
+  for (int i = 0; i < half; i++, y += L.lineStep)
+    for (int col = 0; col < 2; col++)
+    {
+      int controlIndex = i + col * half;
+      if (controlIndex >= HOW_TO_CONTROL_COUNT)
+        continue;
+      const HowToControl &c = HOW_TO_CONTROLS[controlIndex];
+      int x = col == 0 ? L.x0 : L.column2X;
+      drawPixelText(x, y, c.key, s, MENU_RED_LIGHT, -1, -1, BLACK);
+      drawPixelText(x + (HOW_TO_KEY_CHARS + 1) * 6 * s, y, c.action, s, MENU_TEXT, -1, -1, BLACK);
+    }
+  y += L.lineStep;
+  for (int i = 0; i < HOW_TO_TIP_COUNT; i++, y += L.lineStep)
+    drawPixelText(L.x0, y, HOW_TO_TIPS[i], s, MENU_BLUE_LIGHT, -1, -1, BLACK);
+  drawPixelTextCentered(p.cx(), L.footerY, HOW_TO_FOOTER, L.footer, MENU_MUTED);
+}
+
+bool failureScreenVisible()
+{
+  return appScreen == APP_GAMEPLAY && missionStage == MISSION_FAILED &&
+         crashT <= CRASH_BURST_SECONDS - FAILURE_SCREEN_DELAY;
+}
+
+void failureReasonText(char *out, size_t capacity)
+{
+  char reason[64];
+  strncpy(reason, failureReason[0] ? failureReason : "MISSION FAILED", sizeof(reason) - 1);
+  reason[sizeof(reason) - 1] = 0;
+  for (char *c = reason; *c; c++)
+    *c = (char)toupper((unsigned char)*c);
+  snprintf(out, capacity, "REASON: %s", reason);
+}
+
+// Drawn over the finished gameplay frame: CRT scanlines dim the crash scene behind it.
+void drawFailureScreen()
+{
+  setviewport(0, 0, SCREEN_W - 1, SCREEN_H - 1, 1);
+  setcolor(BLACK);
+  for (int y = 0; y < SCREEN_H; y += 2)
+    line(0, y, SCREEN_W - 1, y);
+  drawScreenCornerWebs();
+
+  FailureLayout L = computeFailureLayout(SCREEN_W, SCREEN_H);
+  const PanelRect &p = L.p;
+  drawArcadePanel(p, COLOR(74, 10, 22), MENU_RED, COLOR(52, 40, 96));
+
+  char text[96];
+  strcpy(text, "CITY RESCUE");
+  drawPixelText(p.l + L.margin, L.hudY, text, L.small, MENU_GOLD, -1, -1, BLACK);
+  drawRescueBadge(p.r - L.margin, L.hudY, L.small);
+
+  int shake = crashT > CRASH_BURST_SECONDS - FAILURE_SCREEN_DELAY - 0.3
+                  ? (int)(sin(animT * 70.0) * L.title * 0.6)
+                  : 0;
+  drawPixelTextCentered(p.cx() + shake, L.titleY, FAILURE_TITLE, L.title, MENU_RED, MENU_RED_LIGHT,
+                        COLOR(60, 0, 10), BLACK);
+  failureReasonText(text, sizeof(text));
+  drawPixelTextCentered(p.cx(), L.reasonY, text, L.small, MENU_GOLD, -1, -1, BLACK);
+  drawPixelTextCentered(p.cx(), L.detailY, civilianCarried ? FAILURE_CARRIED_TEXT : FAILURE_WAITING_TEXT,
+                        L.small, MENU_TEXT, -1, -1, BLACK);
+
+  drawOptionList(p.cx(), L.optionY, L.optionStep, FAILURE_MENU_LABELS, MENU_ITEM_COUNT,
+                 failSelection, L.option);
+  drawPixelTextCentered(p.cx(), L.footerY, FAILURE_FOOTER, L.footer, MENU_MUTED);
+}
+
+bool completeScreenVisible()
+{
+  return appScreen == APP_GAMEPLAY && missionStage == MISSION_COMPLETE &&
+         celebT >= COMPLETE_SCREEN_DELAY;
+}
+
+// Fills the four MISSION COMPLETE detail lines from the last genuine completion.
+void completionSummaryLines(char lines[4][64])
+{
+  snprintf(lines[0], 64, "CIVILIANS RESCUED: %d", civilianCarried ? 1 : 0);
+  snprintf(lines[1], 64, "TOTAL RESCUES: %d", records.totalRescues);
+  if (lastCompletionTime > 0.0)
+    snprintf(lines[2], 64, "TIME: %.2f S", lastCompletionTime);
+  else
+    strcpy(lines[2], "TIME: --.-- S");
+  if (records.bestTime > 0.0)
+    snprintf(lines[3], 64, "PERSONAL BEST: %.2f S", records.bestTime);
+  else
+    strcpy(lines[3], "PERSONAL BEST: --.-- S");
+}
+
+void completionRecordNote(char *out, size_t capacity)
+{
+  if (replayCompletionNoRecord)
+    snprintf(out, capacity, "REPLAY - NO RECORD CHANGES");
+  else if (lastCompletionNewBest && lastPreviousBest < 0.0)
+    snprintf(out, capacity, "%s  FIRST RECORD", NEW_RECORD_TEXT);
+  else if (lastCompletionNewBest)
+    snprintf(out, capacity, "%s  WAS %.2f S", NEW_RECORD_TEXT, lastPreviousBest);
+  else if (lastCompletionTime > 0.0 && records.bestTime > 0.0)
+    snprintf(out, capacity, "+%.2f S FROM YOUR BEST", lastCompletionTime - records.bestTime);
+  else
+    out[0] = 0;
+}
+
+// Drawn over the finished gameplay frame, like the failure screen.
+void drawCompleteScreen()
+{
+  setviewport(0, 0, SCREEN_W - 1, SCREEN_H - 1, 1);
+  setcolor(BLACK);
+  for (int y = 0; y < SCREEN_H; y += 2)
+    line(0, y, SCREEN_W - 1, y);
+  drawScreenCornerWebs();
+
+  CompleteLayout L = computeCompleteLayout(SCREEN_W, SCREEN_H);
+  const PanelRect &p = L.p;
+  drawArcadePanel(p, COLOR(14, 40, 104), MENU_RED, COLOR(40, 60, 118));
+
+  char text[96];
+  strcpy(text, "CITY RESCUE");
+  drawPixelText(p.l + L.margin, L.hudY, text, L.small, MENU_GOLD, -1, -1, BLACK);
+  drawRescueBadge(p.r - L.margin, L.hudY, L.small);
+  if (!recordsSaveOk)
+    drawPixelTextCentered(p.cx(), L.hudY, RECORD_SAVE_FAILED_TEXT, L.small, MENU_RED_LIGHT, -1, -1, BLACK);
+
+  int spiderScale = L.small > 1 ? L.small : 2;
+  drawHangingSpider(p.l + p.w() / 4, p.t + 2, L.titleY - 13 * spiderScale, spiderScale);
+  drawHangingSpider(p.r - p.w() / 4, p.t + 2, L.titleY - 13 * spiderScale, spiderScale);
+  drawPixelTextCentered(p.cx(), L.titleY, COMPLETE_TITLE, L.title, MENU_BLUE, MENU_BLUE_LIGHT,
+                        MENU_BLUE_DARK, BLACK);
+
+  char lines[4][64];
+  completionSummaryLines(lines);
+  for (int i = 0; i < 4; i++)
+  {
+    bool bestLine = i == 3;
+    int col = bestLine ? (lastCompletionNewBest ? MENU_GOLD : MENU_BLUE_LIGHT) : MENU_TEXT;
+    drawPixelTextCentered(p.cx(), L.infoY + i * L.infoStep, lines[i], L.small, col, -1, -1, BLACK);
+  }
+  completionRecordNote(text, sizeof(text));
+  if (text[0])
+  {
+    int y = L.infoY + 4 * L.infoStep;
+    if (lastCompletionNewBest)
+    {
+      bool flash = fmod(animT, 0.5) < 0.3;
+      int w = pixelTextWidth(text, L.small);
+      setfillstyle(SOLID_FILL, MENU_RED_DARK);
+      bar(p.cx() - w / 2 - 3 * L.small, y - 2 * L.small, p.cx() + w / 2 + 3 * L.small, y + 9 * L.small);
+      setcolor(MENU_GOLD);
+      rectangle(p.cx() - w / 2 - 3 * L.small, y - 2 * L.small, p.cx() + w / 2 + 3 * L.small, y + 9 * L.small);
+      drawPixelTextCentered(p.cx(), y, text, L.small, flash ? MENU_GOLD : WHITE, -1, -1, BLACK);
+    }
+    else
+      drawPixelTextCentered(p.cx(), y, text, L.small, MENU_MUTED, -1, -1, BLACK);
+  }
+
+  drawOptionList(p.cx(), L.optionY, L.optionStep, COMPLETE_MENU_LABELS, COMPLETE_ITEM_COUNT,
+                 completeSelection, L.option);
+  drawPixelTextCentered(p.cx(), L.footerY, COMPLETE_FOOTER, L.footer, MENU_MUTED);
+}
+
+void renderMenuScreen()
+{
+  setviewport(0, 0, SCREEN_W - 1, SCREEN_H - 1, 1);
+  setbkcolor(BLACK);
+  cleardevice();
+  if (appScreen == APP_HOW_TO_PLAY)
+    drawHowToPlayScreen();
+  else
+    drawMainMenuScreen();
+  drawCreatorSignature();
+  swapbuffers();
+}
+
+// ---------- input (reads keyPressed, then consumes the menu keys) ----------
+int wrapMenuSelection(int selection, int direction, int count = MENU_ITEM_COUNT)
+{
+  return (selection + direction + count) % count;
+}
+
+void consumeMenuKeys()
+{
+  keyPressed[VK_UP] = keyPressed[VK_DOWN] = false;
+  keyPressed[VK_RETURN] = keyPressed[VK_ESCAPE] = keyPressed[VK_SPACE] = false;
+}
+
+MenuAction readMainMenuInput()
+{
+  MenuAction action = MENU_ACTION_NONE;
+  if (keyPressed[VK_UP])
+    menuSelection = wrapMenuSelection(menuSelection, -1);
+  if (keyPressed[VK_DOWN])
+    menuSelection = wrapMenuSelection(menuSelection, 1);
+  if (keyPressed[VK_RETURN])
+    action = menuSelection == 0 ? MENU_ACTION_START
+             : menuSelection == 1 ? MENU_ACTION_HOW_TO
+                                  : MENU_ACTION_EXIT;
+  if (keyPressed[VK_ESCAPE])
+    action = MENU_ACTION_EXIT;
+  consumeMenuKeys();
+  return action;
+}
+
+MenuAction readHowToInput()
+{
+  MenuAction action = keyPressed[VK_RETURN] || keyPressed[VK_ESCAPE] ? MENU_ACTION_BACK : MENU_ACTION_NONE;
+  consumeMenuKeys();
+  return action;
+}
+
+MenuAction readFailureInput()
+{
+  MenuAction action = MENU_ACTION_NONE;
+  if (keyPressed[VK_UP])
+    failSelection = wrapMenuSelection(failSelection, -1);
+  if (keyPressed[VK_DOWN])
+    failSelection = wrapMenuSelection(failSelection, 1);
+  if (keyPressed[VK_RETURN])
+    action = failSelection == 0 ? MENU_ACTION_RETRY
+             : failSelection == 1 ? MENU_ACTION_MAIN_MENU
+                                  : MENU_ACTION_EXIT;
+  if (keyPressed[VK_ESCAPE])
+    action = MENU_ACTION_MAIN_MENU;
+  consumeMenuKeys();
+  return action;
+}
+
+MenuAction readCompleteInput()
+{
+  MenuAction action = MENU_ACTION_NONE;
+  if (keyPressed[VK_UP])
+    completeSelection = wrapMenuSelection(completeSelection, -1, COMPLETE_ITEM_COUNT);
+  if (keyPressed[VK_DOWN])
+    completeSelection = wrapMenuSelection(completeSelection, 1, COMPLETE_ITEM_COUNT);
+  if (keyPressed[VK_RETURN])
+  {
+    const MenuAction choices[COMPLETE_ITEM_COUNT] = {MENU_ACTION_NEXT_MISSION, MENU_ACTION_REPLAY,
+                                                     MENU_ACTION_MAIN_MENU, MENU_ACTION_EXIT};
+    action = choices[completeSelection];
+  }
+  if (keyPressed[VK_ESCAPE])
+    action = MENU_ACTION_MAIN_MENU;
+  consumeMenuKeys();
+  return action;
+}
+
+// Applies a menu choice. Returns true when the application should exit.
+bool applyMenuAction(MenuAction action)
+{
+  switch (action)
+  {
+  case MENU_ACTION_START: // same path as a fresh launch: tower start + existing intro
+    if (missionIdentity <= recordedMissionIdentity)
+      missionIdentity = recordedMissionIdentity + 1;
+    else if (missionIdentity < 1)
+      missionIdentity = 1;
+    missionCompletionRecorded = false;
+    currentRunIsReplay = false;
+    resetMission();
+    failSelection = 0;
+    appScreen = APP_GAMEPLAY;
+    break;
+  case MENU_ACTION_HOW_TO:
+    appScreen = APP_HOW_TO_PLAY;
+    break;
+  case MENU_ACTION_BACK:
+    appScreen = APP_MAIN_MENU;
+    break;
+  case MENU_ACTION_RETRY:  // same level, straight back into the mission (intro skipped)
+  case MENU_ACTION_REPLAY: // REPLAY after success restarts mission Identity without counting
+    resetMission();
+    beginMission();
+    currentRunIsReplay = action == MENU_ACTION_REPLAY;
+    failSelection = 0;
+    completeSelection = 0;
+    appScreen = APP_GAMEPLAY;
+    break;
+  case MENU_ACTION_NEXT_MISSION:
+    missionIdentity++;
+    missionCompletionRecorded = false;
+    currentRunIsReplay = false;
+    resetMission();
+    completeSelection = 0;
+    appScreen = APP_GAMEPLAY;
+    break;
+  case MENU_ACTION_MAIN_MENU:
+    resetMission(); // stops ambience and clears the finished run
+    menuSelection = 0;
+    failSelection = 0;
+    completeSelection = 0;
+    appScreen = APP_MAIN_MENU;
+    break;
+  case MENU_ACTION_EXIT:
+    return true;
+  default:
+    break;
+  }
+  return false;
 }
 
 void drawIntroOverlay()
@@ -2513,7 +3626,7 @@ void drawSidebar()
   char b[96];
 
   hud(x, y, "CITY RESCUE: WEB GUARDIAN", YELLOW);
-  sprintf(b, "C233456 | Level %d", currentLevel);
+  strcpy(b, "C233456 | City Rescue");
   hud(x, y, b);
   y += 4;
   const char *stageName = "Intro";
@@ -2631,9 +3744,9 @@ void updateHint()
   else if (paused)
     strcpy(hint, "PAUSED: P resumes, N advances 0.05 s");
   else if (missionStage == MISSION_FAILED)
-    strcpy(hint, "MISSION FAILED - press R to restart");
+    strcpy(hint, "MISSION FAILED - UP/DOWN + ENTER: retry, main menu or exit | R restarts");
   else if (missionStage == MISSION_COMPLETE)
-    strcpy(hint, "MISSION COMPLETE - press R for another rescue");
+    strcpy(hint, "MISSION COMPLETE - UP/DOWN + ENTER: next, replay, menu or exit | R restarts");
   else if (missionStage == STAGE_1_REACH_CIVILIAN && mode == M_STAND &&
            landedOn == RESCUE_BUILDING)
     strcpy(hint, "Civilian on this roof: press E to rescue");
@@ -2689,7 +3802,7 @@ void drawBottomBar()
   settextstyle(SANS_SERIF_FONT, HORIZ_DIR, 1);
   setcolor(WHITE);
   outtextxy(8, VIEW_H + 5, (char *)"SPACE attach/release | E rescue | LEFT/RIGHT anchor | ENTER plan current objective | X replay/stop | R restart");
-  outtextxy(8, VIEW_H + 24, (char *)"UP/DOWN release angle | Q auto-release | Y day/night | F maximize/restore | V route | P pause | N step | M slow-mo | L switch level | S SFX | B ambience | ESC exit");
+  outtextxy(8, VIEW_H + 24, (char *)"UP/DOWN release angle | Q auto-release | Y day/night | F maximize/restore | V route | P pause | N step | M slow-mo | S SFX | B ambience | ESC exit");
   setcolor(YELLOW);
   outtextxy(8, VIEW_H + 44, hint);
   setbkcolor(BLACK);
@@ -2703,13 +3816,16 @@ void renderFrame()
   cleardevice();
   setviewport(0, 0, VIEW_W - 1, VIEW_H - 1, 1); // clip the city drawing to its own area
   drawScene();
-  if (mode == M_CRASHED)
-    drawFailureOverlay();
   if (missionStage == MISSION_INTRO)
     drawIntroOverlay();
   setviewport(0, 0, SCREEN_W - 1, SCREEN_H - 1, 1);
   drawSidebar();
   drawBottomBar();
+  if (failureScreenVisible())
+    drawFailureScreen(); // arcade MISSION FAILED menu over the dimmed scene
+  else if (completeScreenVisible())
+    drawCompleteScreen(); // arcade MISSION COMPLETE menu over the celebration
+  drawCreatorSignature();
   swapbuffers();
 }
 
@@ -2823,6 +3939,622 @@ void check(const char *name, bool ok)
   if (!ok)
     selfTestFailures++;
 }
+// Menu / screen-flow tests. They drive the same input readers and actions the
+// main loop uses, by injecting key presses into keyPressed[].
+void pressOnly(int key)
+{
+  for (int i = 0; i < 256; i++)
+    keyPressed[i] = false;
+  keyPressed[key] = true;
+}
+
+bool layoutFitsAt(int W, int H)
+{
+  MainMenuLayout m = computeMainMenuLayout(W, H);
+  bool mainOk = pixelTextWidth(TITLE_LINE_1, m.title) <= m.p.w() &&
+                pixelTextWidth(TITLE_LINE_2, m.title) <= m.p.w() &&
+                pixelTextWidth(MAIN_MENU_FOOTER, m.footer) <= m.p.w() &&
+                m.title >= 2 &&
+                m.spiderY + 9 * m.small + 3 * m.small < m.title1Y &&
+                m.strandY + 3 * m.small < m.optionY - 2 * m.option &&
+                m.optionStep > 7 * m.option + 4 * m.option &&
+                m.optionY + (MENU_ITEM_COUNT - 1) * m.optionStep + 9 * m.option < m.footerY &&
+                m.footerY + 7 * m.footer < m.p.b;
+  HowToLayout h = computeHowToLayout(W, H);
+  const int lines = HOW_TO_GOAL_COUNT + 2 + (HOW_TO_CONTROL_COUNT + 1) / 2 + 1 + HOW_TO_TIP_COUNT;
+  bool howOk = h.x0 >= h.p.l && h.x0 + HOW_TO_LINE_CHARS * 6 * h.body <= h.p.r &&
+               h.bodyY + lines * h.lineStep <= h.footerY &&
+               pixelTextWidth(HOW_TO_TITLE, h.header) <= h.p.w();
+  FailureLayout f = computeFailureLayout(W, H);
+  bool failOk = pixelTextWidth(FAILURE_TITLE, f.title) <= f.p.w() &&
+                pixelTextWidth(FAILURE_CARRIED_TEXT, f.small) <= f.p.w() &&
+                pixelTextWidth(FAILURE_FOOTER, f.footer) <= f.p.w() &&
+                f.detailY + 7 * f.small < f.optionY - 2 * f.option &&
+                f.optionY + (MENU_ITEM_COUNT - 1) * f.optionStep + 9 * f.option < f.footerY;
+  CompleteLayout c = computeCompleteLayout(W, H);
+  bool completeOk = pixelTextWidth(COMPLETE_TITLE, c.title) <= c.p.w() &&
+                    pixelTextWidth("NEW PERSONAL BEST!  WAS 999.99 S", c.small) <= c.p.w() &&
+                    pixelTextWidth(RECORD_SAVE_FAILED_TEXT, c.small) <= c.p.w() &&
+                    pixelTextWidth(COMPLETE_FOOTER, c.footer) <= c.p.w() &&
+                    c.hudY + 10 * c.small + 6 * (c.small + 1) < c.titleY - 2 * c.small &&
+                    c.infoY + 4 * c.infoStep + 9 * c.small < c.optionY - 2 * c.option &&
+                    c.optionStep > 11 * c.option &&
+                    c.optionY + (COMPLETE_ITEM_COUNT - 1) * c.optionStep + 9 * c.option < c.footerY &&
+                    c.footerY + 7 * c.footer < c.p.b;
+  return mainOk && howOk && failOk && completeOk;
+}
+
+void selfTestMenus()
+{
+  AppScreen savedScreen = appScreen;
+  int savedMenuSelection = menuSelection, savedFailSelection = failSelection;
+  int savedMissionIdentity = missionIdentity, savedRecordedMissionIdentity = recordedMissionIdentity;
+  bool savedMissionCompletionRecorded = missionCompletionRecorded;
+  bool savedCurrentRunIsReplay = currentRunIsReplay;
+  bool savedReplayCompletionNoRecord = replayCompletionNoRecord;
+  GameRecords savedRecords = records;
+  char savedRecordsPath[sizeof(recordsPath)];
+  strcpy(savedRecordsPath, recordsPath);
+  recordsPath[0] = 0; // menu tests never touch a records file
+  bool savedSound = soundEnabled;
+  bool savedKeys[256];
+  memcpy(savedKeys, keyPressed, sizeof(savedKeys));
+  soundEnabled = false;
+
+  check("application launches on the main menu", appScreen == APP_MAIN_MENU && menuSelection == 0);
+  char joinedTitle[64];
+  snprintf(joinedTitle, sizeof(joinedTitle), "%s %s", TITLE_LINE_1, TITLE_LINE_2);
+  check("menu title is the full CITY RESCUE: WEB GUARDIAN",
+        strcmp(GAME_TITLE, "CITY RESCUE: WEB GUARDIAN") == 0 && strcmp(joinedTitle, GAME_TITLE) == 0);
+
+  const char *const reasons[] = {"WORLD BOUNDARY", "BUILDING COLLISION", "CRASH (swing/rope)",
+                                 "GROUND IMPACT", "UNSAFE LANDING", "TIME EXPIRED"};
+  bool glyphsOk = pixelTextSupported(GAME_TITLE) && pixelTextSupported(MAIN_MENU_SUBTITLE) &&
+                  pixelTextSupported(MAIN_MENU_FOOTER) && pixelTextSupported(HOW_TO_TITLE) &&
+                  pixelTextSupported(HOW_TO_FOOTER) && pixelTextSupported(FAILURE_TITLE) &&
+                  pixelTextSupported(FAILURE_FOOTER) && pixelTextSupported(FAILURE_CARRIED_TEXT) &&
+                  pixelTextSupported(FAILURE_WAITING_TEXT) && pixelTextSupported("CONTROLS") &&
+                  pixelTextSupported("BEST TIME --.-- S 0123456789") &&
+                  pixelTextSupported("RESCUES LEVEL 2") && pixelTextSupported(COMPLETE_TITLE) &&
+                  pixelTextSupported(COMPLETE_FOOTER) && pixelTextSupported(RECORD_SAVE_FAILED_TEXT) &&
+                  pixelTextSupported("NEW PERSONAL BEST!  WAS 12.34 S  FIRST RECORD +0.56 S FROM YOUR BEST") &&
+                  pixelTextSupported("CIVILIANS RESCUED: 1 TOTAL RESCUES: 99 TIME: 1.00 S PERSONAL BEST: --.-- S");
+  for (int i = 0; i < COMPLETE_ITEM_COUNT; i++)
+    glyphsOk = glyphsOk && pixelTextSupported(COMPLETE_MENU_LABELS[i]);
+  for (int i = 0; i < MENU_ITEM_COUNT; i++)
+    glyphsOk = glyphsOk && pixelTextSupported(MAIN_MENU_LABELS[i]) &&
+               pixelTextSupported(FAILURE_MENU_LABELS[i]);
+  for (int i = 0; i < HOW_TO_CONTROL_COUNT; i++)
+    glyphsOk = glyphsOk && pixelTextSupported(HOW_TO_CONTROLS[i].key) &&
+               pixelTextSupported(HOW_TO_CONTROLS[i].action);
+  for (int i = 0; i < HOW_TO_GOAL_COUNT; i++)
+    glyphsOk = glyphsOk && pixelTextSupported(HOW_TO_GOAL[i]);
+  for (int i = 0; i < HOW_TO_TIP_COUNT; i++)
+    glyphsOk = glyphsOk && pixelTextSupported(HOW_TO_TIPS[i]);
+  char reasonText[96];
+  for (int i = 0; i < 6; i++)
+  {
+    strcpy(failureReason, reasons[i]);
+    failureReasonText(reasonText, sizeof(reasonText));
+    glyphsOk = glyphsOk && pixelTextSupported(reasonText);
+  }
+  failureReason[0] = 0;
+  check("pixel font covers every menu string", glyphsOk);
+
+  bool layoutsOk = layoutFitsAt(640, 480) && layoutFitsAt(1024, 640) && layoutFitsAt(1280, 720) &&
+                   layoutFitsAt(1366, 645) && layoutFitsAt(1690, 907) && layoutFitsAt(1920, 1030) &&
+                   layoutFitsAt(2560, 1400);
+  check("all four screen layouts fit from 640x480 to 2560x1400", layoutsOk);
+
+  const char *const requiredKeys[] = {"SPACE", "LEFT/RIGHT", "UP/DOWN", "E", "ENTER", "X", "V", "Q", "P",
+                                      "N", "M", "R", "Y", "F", "S", "B", "ESC"};
+  bool controlsListed = true, controlsFit = true;
+  for (int k = 0; k < 17; k++)
+  {
+    bool found = false;
+    for (int i = 0; i < HOW_TO_CONTROL_COUNT; i++)
+      found = found || strcmp(HOW_TO_CONTROLS[i].key, requiredKeys[k]) == 0;
+    controlsListed = controlsListed && found;
+  }
+  for (int i = 0; i < HOW_TO_CONTROL_COUNT; i++)
+    controlsFit = controlsFit && (int)strlen(HOW_TO_CONTROLS[i].key) <= HOW_TO_KEY_CHARS &&
+                  (int)strlen(HOW_TO_CONTROLS[i].action) <= HOW_TO_ACTION_CHARS;
+  for (int i = 0; i < HOW_TO_GOAL_COUNT; i++)
+    controlsFit = controlsFit && (int)strlen(HOW_TO_GOAL[i]) <= HOW_TO_LINE_CHARS;
+  for (int i = 0; i < HOW_TO_TIP_COUNT; i++)
+    controlsFit = controlsFit && (int)strlen(HOW_TO_TIPS[i]) <= HOW_TO_LINE_CHARS;
+  check("how-to lists every gameplay key and fits its columns", controlsListed && controlsFit);
+
+  // Navigation wraps and does not touch gameplay state.
+  resetMission();
+  double angleBefore = releaseAngleDeg;
+  int anchorBefore = selAnchor;
+  Mode modeBefore = mode;
+  appScreen = APP_MAIN_MENU;
+  menuSelection = 0;
+  pressOnly(VK_UP);
+  MenuAction a1 = readMainMenuInput();
+  bool upWrapped = menuSelection == 2 && a1 == MENU_ACTION_NONE;
+  pressOnly(VK_DOWN);
+  readMainMenuInput();
+  pressOnly(VK_DOWN);
+  readMainMenuInput();
+  check("menu UP/DOWN navigate and wrap", upWrapped && menuSelection == 1);
+  pressOnly(VK_RETURN);
+  MenuAction enterAction = readMainMenuInput();
+  check("menu keys never reach gameplay controls",
+        releaseAngleDeg == angleBefore && selAnchor == anchorBefore && mode == modeBefore &&
+            !hasBest && missionStage == MISSION_INTRO &&
+            !keyPressed[VK_RETURN] && !keyPressed[VK_UP] && !keyPressed[VK_DOWN]);
+
+  // HOW TO PLAY and back.
+  applyMenuAction(enterAction);
+  bool onHowTo = enterAction == MENU_ACTION_HOW_TO && appScreen == APP_HOW_TO_PLAY;
+  pressOnly(VK_ESCAPE);
+  applyMenuAction(readHowToInput());
+  bool escBack = appScreen == APP_MAIN_MENU;
+  menuSelection = 1;
+  pressOnly(VK_RETURN);
+  applyMenuAction(readMainMenuInput());
+  pressOnly(VK_RETURN);
+  applyMenuAction(readHowToInput());
+  check("HOW TO PLAY opens and ESC/ENTER return to menu",
+        onHowTo && escBack && appScreen == APP_MAIN_MENU);
+
+  // EXIT from the menu (selection and ESC).
+  menuSelection = 2;
+  pressOnly(VK_RETURN);
+  MenuAction exitChoice = readMainMenuInput();
+  bool exitByChoice = exitChoice == MENU_ACTION_EXIT && applyMenuAction(exitChoice);
+  menuSelection = 0;
+  pressOnly(VK_ESCAPE);
+  check("EXIT GAME and ESC request application exit",
+        exitByChoice && readMainMenuInput() == MENU_ACTION_EXIT && appScreen == APP_MAIN_MENU);
+
+  // START GAME enters the existing gameplay at its normal start.
+  menuSelection = 0;
+  pressOnly(VK_RETURN);
+  bool startQuit = applyMenuAction(readMainMenuInput());
+  check("START GAME opens gameplay at the tower intro",
+        !startQuit && appScreen == APP_GAMEPLAY && missionStage == MISSION_INTRO &&
+            mode == M_SWING && attachedAnchor == 0 &&
+            fabs(body.x - startPoint.x) < 1e-9 && fabs(body.y - startPoint.y) < 1e-9 &&
+            fabs(missionTimeRemaining - MISSION_DURATION) < 1e-9 && !failureScreenVisible());
+
+  // Failure screen appears only after a real failure and the crash burst.
+  beginMission();
+  mode = M_FLIGHT;
+  body = Body{40, 20, 0, -4};
+  landedOn = -1;
+  resolveFlightContact(C_LAND); // ground impact -> real mission failure
+  bool hiddenDuringBurst = missionStage == MISSION_FAILED && !failureScreenVisible();
+  crashT = CRASH_BURST_SECONDS - FAILURE_SCREEN_DELAY;
+  bool shownAfterDelay = failureScreenVisible();
+  crashT = 0.0;
+  char shownReason[96];
+  failureReasonText(shownReason, sizeof(shownReason));
+  check("MISSION FAILED screen follows a real failure with its reason",
+        hiddenDuringBurst && shownAfterDelay && failureScreenVisible() &&
+            strcmp(shownReason, "REASON: GROUND IMPACT") == 0);
+  MissionStage stageBefore = missionStage;
+  angleBefore = releaseAngleDeg;
+  failSelection = 0;
+  pressOnly(VK_DOWN);
+  readFailureInput();
+  pressOnly(VK_UP);
+  readFailureInput();
+  pressOnly(VK_UP);
+  readFailureInput();
+  check("failure menu navigates without gameplay side effects",
+        failSelection == 2 && missionStage == stageBefore && releaseAngleDeg == angleBefore &&
+            !hasBest && mode == M_CRASHED);
+
+  // RETRY MISSION restarts the same level straight into stage 1.
+  failSelection = 0;
+  failureAudioPending = true;
+  pressOnly(VK_RETURN);
+  bool retryQuit = applyMenuAction(readFailureInput());
+  check("RETRY MISSION restarts the mission from the tower",
+        !retryQuit && appScreen == APP_GAMEPLAY && missionStage == STAGE_1_REACH_CIVILIAN &&
+            mode == M_SWING && attachedAnchor == 0 && !civilianCarried &&
+            fabs(missionTimeRemaining - MISSION_DURATION) < 1e-9 && crashT == 0.0 &&
+            !failureAudioPending && failureReason[0] == 0 &&
+            !failureScreenVisible());
+
+  // MAIN MENU returns to the start screen and stops the mission.
+  mode = M_FLIGHT;
+  body = Body{40, 20, 0, -4};
+  landedOn = -1;
+  resolveFlightContact(C_LAND);
+  crashT = 0.0;
+  failSelection = 1;
+  pressOnly(VK_RETURN);
+  applyMenuAction(readFailureInput());
+  bool backToMenu = appScreen == APP_MAIN_MENU && missionStage == MISSION_INTRO &&
+                    !ambienceOpen && menuSelection == 0 && !failureScreenVisible();
+  appScreen = APP_GAMEPLAY;
+  beginMission();
+  mode = M_FLIGHT;
+  landedOn = -1;
+  resolveFlightContact(C_LAND);
+  crashT = 0.0;
+  pressOnly(VK_ESCAPE);
+  MenuAction escAction = readFailureInput();
+  failSelection = 2;
+  pressOnly(VK_RETURN);
+  MenuAction exitAction = readFailureInput();
+  check("MAIN MENU (or ESC) leaves the failure screen; EXIT exits",
+        backToMenu && escAction == MENU_ACTION_MAIN_MENU && exitAction == MENU_ACTION_EXIT &&
+            applyMenuAction(exitAction));
+
+  // Completed missions feed the menu's best time and hearts.
+  resetMission();
+  beginMission();
+  rescueTakeoffPending = false;
+  civilianCarried = true;
+  missionStage = STAGE_2_DELIVER_TO_SAFETY;
+  setGoalOnBuilding(EXTRACTION_BUILDING, extractionPoint.x);
+  body = Body{goalPoint.x, goalPoint.y + BODY_R, 0, 0};
+  landedOn = EXTRACTION_BUILDING;
+  mode = M_FLIGHT;
+  elapsed = 12.5;
+  records.totalRescues = 0;
+  records.bestTime = -1.0;
+  completeMission();
+  check("completed mission updates menu best time and rescues",
+        missionStage == MISSION_COMPLETE && records.totalRescues == 1 && fabs(records.bestTime - 12.5) < 1e-9);
+
+  resetMission();
+  appScreen = savedScreen;
+  menuSelection = savedMenuSelection;
+  failSelection = savedFailSelection;
+  records = savedRecords;
+  strcpy(recordsPath, savedRecordsPath);
+  missionIdentity = savedMissionIdentity;
+  recordedMissionIdentity = savedRecordedMissionIdentity;
+  missionCompletionRecorded = savedMissionCompletionRecorded;
+  currentRunIsReplay = savedCurrentRunIsReplay;
+  replayCompletionNoRecord = savedReplayCompletionNoRecord;
+  soundEnabled = savedSound;
+  memcpy(keyPressed, savedKeys, sizeof(savedKeys));
+}
+
+// ---------- persistent records + MISSION COMPLETE screen tests ----------
+bool readTextFile(const char *path, char *out, size_t capacity)
+{
+  FILE *file = fopen(path, "r");
+  if (file == NULL)
+    return false;
+  size_t n = fread(out, 1, capacity - 1, file);
+  out[n] = 0;
+  fclose(file);
+  return true;
+}
+
+bool writeTextFile(const char *path, const char *text)
+{
+  FILE *file = fopen(path, "w");
+  if (file == NULL)
+    return false;
+  fputs(text, file);
+  return fclose(file) == 0;
+}
+
+// Lands a carried civilian on the safe-zone strip through the normal flight-contact path.
+void landOnSafeZone(double missionTime)
+{
+  missionStage = STAGE_2_DELIVER_TO_SAFETY;
+  civilianCarried = true;
+  rescueTakeoffPending = false;
+  setGoalOnBuilding(EXTRACTION_BUILDING, extractionPoint.x);
+  mode = M_FLIGHT;
+  body = Body{goalPoint.x, goalPoint.y + BODY_R, 0, 0};
+  landedOn = EXTRACTION_BUILDING;
+  elapsed = missionTime;
+  resolveFlightContact(C_LAND);
+}
+
+void selfTestRecords()
+{
+  GameRecords savedRecords = records;
+  char savedPath[sizeof(recordsPath)], savedStatus[sizeof(recordsStatus)];
+  strcpy(savedPath, recordsPath);
+  strcpy(savedStatus, recordsStatus);
+  AppScreen savedScreen = appScreen;
+  int savedComplete = completeSelection;
+  bool savedSound = soundEnabled, savedSaveOk = recordsSaveOk;
+  int savedMissionIdentity = missionIdentity;
+  int savedRecordedMissionIdentity = recordedMissionIdentity;
+  bool savedMissionCompletionRecorded = missionCompletionRecorded;
+  bool savedCurrentRunIsReplay = currentRunIsReplay;
+  bool savedReplayCompletionNoRecord = replayCompletionNoRecord;
+  soundEnabled = false;
+  missionIdentity = 1;
+  recordedMissionIdentity = 0;
+  missionCompletionRecorded = false;
+  currentRunIsReplay = false;
+  replayCompletionNoRecord = false;
+
+  GameRecords r = {0, -1.0};
+  bool first = applyCompletionToRecords(r, 30.5);
+  check("records: first completion sets the first personal best",
+        first && r.totalRescues == 1 && fabs(r.bestTime - 30.5) < 1e-12);
+  bool slower = applyCompletionToRecords(r, 41.0);
+  check("records: slower time never replaces the best",
+        !slower && r.totalRescues == 2 && fabs(r.bestTime - 30.5) < 1e-12);
+  bool faster = applyCompletionToRecords(r, 22.25);
+  bool equal = applyCompletionToRecords(r, 22.25);
+  check("records: only a strictly faster time is a new best",
+        faster && !equal && r.totalRescues == 4 && fabs(r.bestTime - 22.25) < 1e-12);
+  bool zero = applyCompletionToRecords(r, 0.0), nan = applyCompletionToRecords(r, std::nan(""));
+  check("records: invalid completion times change nothing",
+        !zero && !nan && r.totalRescues == 4 && fabs(r.bestTime - 22.25) < 1e-12);
+
+  // Use a throw-away file beside the executable; the real records file is never touched.
+  initRecordsPath(); // real path is < MAX_PATH, so ".selftest" always fits in recordsPath
+  char testPath[sizeof(recordsPath)], badPath[sizeof(recordsPath) + 8];
+  strcpy(testPath, recordsPath[0] ? recordsPath : RECORDS_FILE_NAME);
+  strcat(testPath, ".selftest");
+  snprintf(badPath, sizeof(badPath), "%s.bad", testPath);
+  strcpy(recordsPath, testPath);
+  DeleteFileA(testPath);
+  DeleteFileA(badPath);
+
+  bool missingOk = loadRecords();
+  check("records: missing file is a clean first launch",
+        missingOk && records.totalRescues == 0 && records.bestTime < 0.0 && !recordsFileUnreadable);
+
+  records.totalRescues = 7;
+  records.bestTime = 19.125;
+  bool saved = saveRecords();
+  records.totalRescues = 0;
+  records.bestTime = -1.0;
+  bool loaded = loadRecords();
+  char content[512] = "";
+  readTextFile(testPath, content, sizeof(content));
+  check("records: save then load restores rescues and best time",
+        saved && loaded && records.totalRescues == 7 && fabs(records.bestTime - 19.125) < 1e-6 &&
+            strncmp(content, "CITY_RESCUE_RECORDS 1", 21) == 0);
+
+  writeTextFile(testPath, "this is not a records file\n");
+  bool garbageLoaded = loadRecords();
+  bool garbageRejected = !garbageLoaded && recordsFileUnreadable && records.totalRescues == 0 &&
+                         records.bestTime < 0.0;
+  writeTextFile(testPath, "CITY_RESCUE_RECORDS 1\ntotal_rescues 3\nbest_time -1.000000\n");
+  bool inconsistentRejected = !loadRecords() && recordsFileUnreadable;
+  writeTextFile(testPath, "CITY_RESCUE_RECORDS 1\ntotal_rescues -2\nbest_time 10.0\n");
+  bool negativeRejected = !loadRecords() && recordsFileUnreadable;
+  check("records: damaged or inconsistent files are not trusted",
+        garbageRejected && inconsistentRejected && negativeRejected);
+
+  writeTextFile(testPath, "garbage that must survive\n");
+  loadRecords();
+  records.totalRescues = 1;
+  records.bestTime = 40.0;
+  saveRecords();
+  char badContent[128] = "";
+  bool badKept = readTextFile(badPath, badContent, sizeof(badContent)) &&
+                 strcmp(badContent, "garbage that must survive\n") == 0;
+  bool reloaded = loadRecords() && records.totalRescues == 1 && fabs(records.bestTime - 40.0) < 1e-6;
+  check("records: unreadable file is kept as .bad before saving", badKept && reloaded);
+
+  // Genuine completions only, via the real completion logic.
+  records.totalRescues = 5;
+  records.bestTime = 20.0;
+  saveRecords();
+  resetMission();
+  appScreen = APP_GAMEPLAY;
+  beginMission();
+  rescueCivilian(); // not on the roof: rejected, nothing counted
+  bool pickupIgnored = records.totalRescues == 5;
+  civilianCarried = true;
+  missionStage = STAGE_2_DELIVER_TO_SAFETY;
+  body = Body{buildings[1].x + 1.0, buildings[1].y + buildings[1].h + BODY_R, 0, 0};
+  landedOn = 1;
+  elapsed = 9.0;
+  completeMission(); // wrong roof: guard rejects it
+  bool wrongRoofIgnored = records.totalRescues == 5 && missionStage == STAGE_2_DELIVER_TO_SAFETY;
+  mode = M_FLIGHT;
+  resolveFlightContact(C_LAND); // unsafe landing -> failure
+  bool failureIgnored = missionStage == MISSION_FAILED && records.totalRescues == 5 &&
+                        fabs(records.bestTime - 20.0) < 1e-12;
+  check("records: failures, pickups and wrong roofs are not counted",
+        pickupIgnored && wrongRoofIgnored && failureIgnored);
+
+  resetMission();
+  missionCompletionRecorded = false;
+  currentRunIsReplay = false;
+  beginMission();
+  landOnSafeZone(25.0); // slower than 20.0
+  completeMission();     // a second call must not count twice
+  GameRecords afterSlow = records;
+  loadRecords();
+  check("records: slower completion counts the rescue but keeps the saved best",
+        missionStage == MISSION_COMPLETE && afterSlow.totalRescues == 6 &&
+            fabs(afterSlow.bestTime - 20.0) < 1e-12 && !lastCompletionNewBest &&
+            fabs(lastCompletionTime - 25.0) < 1e-12 &&
+            records.totalRescues == 6 && fabs(records.bestTime - 20.0) < 1e-6);
+
+  missionIdentity++;
+  resetMission();
+  missionCompletionRecorded = false;
+  currentRunIsReplay = false;
+  beginMission();
+  landOnSafeZone(15.5);
+  GameRecords afterFast = records;
+  loadRecords();
+  check("records: faster completion saves a new personal best",
+        afterFast.totalRescues == 7 && fabs(afterFast.bestTime - 15.5) < 1e-12 &&
+            lastCompletionNewBest && fabs(lastPreviousBest - 20.0) < 1e-12 &&
+            records.totalRescues == 7 && fabs(records.bestTime - 15.5) < 1e-6);
+
+  DeleteFileA(testPath);
+  loadRecords();
+  missionIdentity++;
+  resetMission();
+  missionCompletionRecorded = false;
+  currentRunIsReplay = false;
+  beginMission();
+  landOnSafeZone(33.0);
+  char note[96], lines[4][64];
+  completionRecordNote(note, sizeof(note));
+  completionSummaryLines(lines);
+  check("records: first-ever completion is reported as the first record",
+        records.totalRescues == 1 && fabs(records.bestTime - 33.0) < 1e-12 && lastCompletionNewBest &&
+            lastPreviousBest < 0.0 && strstr(note, "FIRST RECORD") != NULL &&
+            strcmp(lines[0], "CIVILIANS RESCUED: 1") == 0 && strcmp(lines[1], "TOTAL RESCUES: 1") == 0 &&
+            strcmp(lines[2], "TIME: 33.00 S") == 0 && strcmp(lines[3], "PERSONAL BEST: 33.00 S") == 0);
+
+  // MISSION COMPLETE screen flow.
+  celebT = 0.2;
+  bool hiddenDuringCelebration = !completeScreenVisible();
+  celebT = COMPLETE_SCREEN_DELAY;
+  bool shown = completeScreenVisible() && !failureScreenVisible();
+  check("MISSION COMPLETE screen follows the celebration", hiddenDuringCelebration && shown);
+  double angleBefore = releaseAngleDeg;
+  int anchorBefore = selAnchor;
+  completeSelection = 0;
+  pressOnly(VK_UP);
+  readCompleteInput();
+  bool wrappedUp = completeSelection == 3;
+  pressOnly(VK_DOWN);
+  readCompleteInput();
+  pressOnly(VK_DOWN);
+  readCompleteInput();
+  check("complete menu navigates four options without gameplay side effects",
+        wrappedUp && completeSelection == 1 && releaseAngleDeg == angleBefore &&
+            selAnchor == anchorBefore && missionStage == MISSION_COMPLETE && !hasBest);
+
+  char recordsBeforeReplay[512] = "", recordsAfterReplay[512] = "";
+  bool replayRecordsSnapshot = readTextFile(testPath, recordsBeforeReplay, sizeof(recordsBeforeReplay));
+  loadCity();
+  completeSelection = 1;
+  pressOnly(VK_RETURN);
+  bool replayQuit = applyMenuAction(readCompleteInput()); // selection 1 = REPLAY
+  check("REPLAY restarts the same mission from the tower",
+        !replayQuit && appScreen == APP_GAMEPLAY &&
+            missionStage == STAGE_1_REACH_CIVILIAN && mode == M_SWING && !civilianCarried &&
+            fabs(missionTimeRemaining - MISSION_DURATION) < 1e-9 && records.totalRescues == 1 &&
+            currentRunIsReplay && missionCompletionRecorded &&
+            recordedMissionIdentity == missionIdentity && !completeScreenVisible());
+
+  int rescuesBeforeReplayWin = records.totalRescues;
+  double bestBeforeReplayWin = records.bestTime;
+  landOnSafeZone(40.0);
+  bool replayWinSaved = loadRecords();
+  bool replayWinFileUnchanged =
+      readTextFile(testPath, recordsAfterReplay, sizeof(recordsAfterReplay)) &&
+      strcmp(recordsBeforeReplay, recordsAfterReplay) == 0;
+  bool replayWinNoCount = missionStage == MISSION_COMPLETE &&
+                          replayRecordsSnapshot && replayWinSaved && replayWinFileUnchanged &&
+                          records.totalRescues == rescuesBeforeReplayWin &&
+                          fabs(records.bestTime - bestBeforeReplayWin) < 1e-12 &&
+                          replayCompletionNoRecord && !lastCompletionNewBest;
+  check("REPLAY win leaves saved rescues and personal best unchanged", replayWinNoCount);
+
+  resetMission();
+  beginMission();
+  bool replayStateSurvivesInitialization = currentRunIsReplay;
+  mode = M_FLIGHT;
+  body = Body{40, 20, 0, -4};
+  landedOn = -1;
+  elapsed = 35.0;
+  resolveFlightContact(C_LAND);
+  bool replayFailSaved = loadRecords();
+  bool replayFailFileUnchanged =
+      readTextFile(testPath, recordsAfterReplay, sizeof(recordsAfterReplay)) &&
+      strcmp(recordsBeforeReplay, recordsAfterReplay) == 0;
+  bool replayFailNoCount = missionStage == MISSION_FAILED &&
+                           replayStateSurvivesInitialization && replayFailSaved &&
+                           replayFailFileUnchanged &&
+                           records.totalRescues == rescuesBeforeReplayWin &&
+                           fabs(records.bestTime - bestBeforeReplayWin) < 1e-12;
+  check("REPLAY fail leaves saved rescues and personal best unchanged", replayFailNoCount);
+
+  resetMission();
+  beginMission();
+  missionCompletionRecorded = false;
+  currentRunIsReplay = false;
+  celebT = COMPLETE_SCREEN_DELAY;
+  Building nextMissionBuildings[NUM_BUILDINGS];
+  Anchor nextMissionAnchors[NUM_ANCHORS];
+  for (int i = 0; i < NUM_BUILDINGS; i++)
+    nextMissionBuildings[i] = buildings[i];
+  for (int i = 0; i < NUM_ANCHORS; i++)
+    nextMissionAnchors[i] = anchors[i];
+  Point2 nextMissionCivilian = civilianPoint;
+  Point2 nextMissionExtraction = extractionPoint;
+  int missionBeforeNext = missionIdentity;
+  completeSelection = 0;
+  pressOnly(VK_RETURN);
+  applyMenuAction(readCompleteInput()); // NEXT MISSION
+  bool sameCity = true, sameAnchors = true;
+  for (int i = 0; i < NUM_BUILDINGS; i++)
+    sameCity = sameCity && buildings[i].x == nextMissionBuildings[i].x &&
+               buildings[i].y == nextMissionBuildings[i].y &&
+               buildings[i].w == nextMissionBuildings[i].w &&
+               buildings[i].h == nextMissionBuildings[i].h;
+  for (int i = 0; i < NUM_ANCHORS; i++)
+    sameAnchors = sameAnchors && anchors[i].x == nextMissionAnchors[i].x &&
+                  anchors[i].y == nextMissionAnchors[i].y;
+  bool nextOk = appScreen == APP_GAMEPLAY &&
+                missionIdentity == missionBeforeNext + 1 &&
+                missionStage == MISSION_INTRO && mode == M_SWING &&
+                fabs(civilianPoint.x - nextMissionCivilian.x) < 1e-12 &&
+                fabs(civilianPoint.y - nextMissionCivilian.y) < 1e-12 &&
+                fabs(extractionPoint.x - nextMissionExtraction.x) < 1e-12 &&
+                fabs(extractionPoint.y - nextMissionExtraction.y) < 1e-12 &&
+                sameCity && sameAnchors;
+  check("NEXT MISSION advances identity without changing city geometry", nextOk);
+
+  beginMission();
+  int rescuesBeforeNextWin = records.totalRescues;
+  landOnSafeZone(40.0);
+  bool nextWinSaved = loadRecords();
+  check("NEXT MISSION win counts exactly one new rescue",
+        missionStage == MISSION_COMPLETE && nextWinSaved &&
+            records.totalRescues == rescuesBeforeNextWin + 1 &&
+            fabs(records.bestTime - bestBeforeReplayWin) < 1e-12 &&
+            !replayCompletionNoRecord);
+  celebT = COMPLETE_SCREEN_DELAY;
+  completeSelection = 2;
+  pressOnly(VK_RETURN);
+  applyMenuAction(readCompleteInput()); // MAIN MENU
+  bool menuOk = appScreen == APP_MAIN_MENU && missionStage == MISSION_INTRO && !ambienceOpen;
+  appScreen = APP_GAMEPLAY;
+  beginMission();
+  landOnSafeZone(40.0);
+  celebT = COMPLETE_SCREEN_DELAY;
+  pressOnly(VK_ESCAPE);
+  MenuAction esc = readCompleteInput();
+  completeSelection = 3;
+  pressOnly(VK_RETURN);
+  MenuAction exitChoice = readCompleteInput();
+  check("MAIN MENU / ESC / EXIT GAME work from the complete screen",
+        menuOk && esc == MENU_ACTION_MAIN_MENU && exitChoice == MENU_ACTION_EXIT &&
+            applyMenuAction(exitChoice));
+
+  DeleteFileA(testPath);
+  DeleteFileA(badPath);
+  resetMission();
+  records = savedRecords;
+  strcpy(recordsPath, savedPath);
+  strcpy(recordsStatus, savedStatus);
+  recordsSaveOk = savedSaveOk;
+  recordsFileUnreadable = false;
+  appScreen = savedScreen;
+  missionIdentity = savedMissionIdentity;
+  recordedMissionIdentity = savedRecordedMissionIdentity;
+  missionCompletionRecorded = savedMissionCompletionRecorded;
+  currentRunIsReplay = savedCurrentRunIsReplay;
+  replayCompletionNoRecord = savedReplayCompletionNoRecord;
+  loadCity();
+  completeSelection = savedComplete;
+  soundEnabled = savedSound;
+  for (int i = 0; i < 256; i++)
+    keyPressed[i] = false;
+}
+
 void selfTest()
 {
   selfTestFailures = 0;
@@ -3683,6 +5415,8 @@ void selfTest()
   if (oldAmbienceOpen && ambienceEnabled)
     startAmbience();
   strcpy(audioStatus, oldAudioStatus);
+  selfTestMenus();
+  selfTestRecords();
   printf("===== END =====\n\n");
 }
 
@@ -3713,7 +5447,7 @@ int main(int argc, char **argv)
   SCREEN_H = windowedHeight;
 
   srand((unsigned)time(NULL));
-  loadLevel(currentLevel);
+  loadCity();
   resetMission();
   if (argc > 1 && strcmp(argv[1], "--self-test") == 0)
   {
@@ -3723,6 +5457,8 @@ int main(int argc, char **argv)
     selfTest();
     return selfTestFailures == 0 ? 0 : 1;
   }
+  initRecordsPath();
+  loadRecords();
 
   int windowId = initwindow(maxClientWidth, maxClientHeight,
                             (char *)"CITY RESCUE: WEB GUARDIAN",
@@ -3805,6 +5541,26 @@ int main(int argc, char **argv)
     }
 
     updateKeys();
+    // Start menu / how-to screens: only menu keys (plus F for the window) are read,
+    // and gameplay code is not reached, so gameplay keys cannot act here.
+    if (appScreen != APP_GAMEPLAY)
+    {
+      if (keyPressed['F'])
+        toggleWindowMaximize();
+      MenuAction action = appScreen == APP_MAIN_MENU ? readMainMenuInput() : readHowToInput();
+      clearmouseclick(WM_LBUTTONDOWN);
+      if (applyMenuAction(action))
+        break;
+      if (appScreen == APP_GAMEPLAY)
+      {
+        last = clock(); // enter gameplay with a fresh frame clock
+        acc = 0.0;
+        continue;
+      }
+      renderMenuScreen();
+      delay(8);
+      continue;
+    }
     if (missionStage == MISSION_INTRO)
     {
       introT += ft;
@@ -3852,18 +5608,48 @@ int main(int argc, char **argv)
       delay(8);
       continue;
     }
+    // MISSION FAILED / MISSION COMPLETE menus: UP/DOWN/ENTER/ESC drive the menu only.
+    // R keeps its existing restart behaviour; F and Y stay window/visual toggles.
+    if (failureScreenVisible() || completeScreenVisible())
+    {
+      bool completeScreen = completeScreenVisible();
+      if (keyPressed['F'])
+        toggleWindowMaximize();
+      if (keyPressed['Y'])
+        toggleVisualMode();
+      bool restartKey = keyPressed['R'];
+      MenuAction action = restartKey ? MENU_ACTION_NONE
+                                     : completeScreen ? readCompleteInput()
+                                                      : readFailureInput();
+      consumeMenuKeys();
+      clearmouseclick(WM_LBUTTONDOWN);
+      if (restartKey)
+      {
+        if (completeScreen)
+          currentRunIsReplay = true;
+        resetMission();
+      }
+      if (applyMenuAction(action))
+        break;
+      if (restartKey || action != MENU_ACTION_NONE)
+      {
+        last = clock();
+        acc = 0.0;
+      }
+      if (appScreen == APP_GAMEPLAY)
+      {
+        updateHint();
+        renderFrame();
+      }
+      delay(8);
+      continue;
+    }
     if (keyPressed[VK_ESCAPE])
       break;
     if (keyPressed['R'])
     {
-      resetMission();
-      last = clock();
-      acc = 0.0;
-    }
-    if (keyPressed['L'])
-    {
-      currentLevel = 3 - currentLevel;
-      loadLevel(currentLevel);
+      if (missionStage == MISSION_COMPLETE)
+        currentRunIsReplay = true;
       resetMission();
       last = clock();
       acc = 0.0;
@@ -3990,3 +5776,4 @@ int main(int argc, char **argv)
   closegraph();
   return 0;
 }
+
